@@ -2,7 +2,7 @@
 
 让 **电脑主板 / 机箱 RGB 灯光随系统音乐闪烁** 的 OpenRGB 原生插件（C++ / Qt）。
 
-不占用音频线、不用麦克风：插件通过 **WASAPI Loopback** 采集 Windows 默认播放设备正在输出的声音，计算响度与节奏重音（onset），然后直接通过 OpenRGB 的 RGBController 接口逐灯写入颜色——所以不需要再单独跑 SDK 客户端，也不再依赖 Python。
+不占用音频线、不用麦克风（也可以选麦克风）：插件通过 **WASAPI Loopback** 采集 Windows 正在输出的声音，计算响度与节奏重音（onset），然后直接通过 OpenRGB 的 RGBController 接口逐灯写入颜色——所以不需要再单独跑 SDK 客户端，也不再依赖 Python。音频源可选：跟随默认播放设备、指定播放/采集设备，或者**只采集某一个应用的声音**（如 `cloudmusic.exe`）。
 
 默认效果：**#66CCFF 浅蓝色，跟随鼓点/重音闪烁**，重音瞬间冲到最亮再快速回落。
 
@@ -32,23 +32,25 @@
 ## 功能特性
 
 - 🎵 **系统音频回环采集**：WASAPI Loopback 直接读默认播放设备，浏览器 / 音乐软件 / 游戏 / 视频的声音都联动，不需要麦克风。
+- 🎚️ **音频源可选**：下拉框可选「默认播放设备（自动跟随）」「指定播放设备」「某个应用（仅此应用）」或「麦克风 / 线路输入」；点「刷新」重新扫描设备和正在发声的应用。
+- 🎯 **单应用采集（进程回环）**：用 Windows 的 `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK` 只统计目标应用（含其子进程，如浏览器播放器进程）的声音，其他软件的声音不会触发灯光。
 - ⚡ **节奏触发式闪烁**：慢速平均响度做突增检测（onset）——鼓点/重音瞬间冲到最亮，再用可调的回落时间常数衰减；持续音乐只保留较低底亮，所以是“闪”而不是一直亮。
 - 🔁 **自适应音量**：慢速峰值跟踪归一化响度，系统音量大小都能触发。
 - 🎨 **自定义颜色**：预设色块、Hex 输入框、系统调色板任选；默认 `#66CCFF`。
-- 🖥️ **内嵌 OpenRGB 的标签页**：顶部标签「Audio Flash」，界面包含模式、颜色、亮度、音乐响应四组控件，实时电平条、设备 / 灯珠数、音频源设备名。
+- 🖥️ **内嵌 OpenRGB 的标签页**：顶部标签「Audio Flash」，界面包含模式、颜色、亮度、音乐响应四组控件，实时电平条、设备 / 灯珠数、当前采集源名称和音频源选择下拉框。
 - 🚀 **跟随设备热拔插**：OpenRGB 重新扫描设备后自动刷新控制器列表（`ResourceManagerUpdated`）。
 - 💾 **设置自动保存**：所有改动写入 OpenRGB 的设置文件（`AudioFlashPlugin` key），重启 OpenRGB 沿用。
-- 🪟 **纯 Win32 音频采集**：用 `IAudioClient` + `AUDCLNT_STREAMFLAGS_LOOPBACK`，不引第三方音频库；支持 float32 / int16 / int32 混合格式。
+- 🪟 **纯 Win32 音频采集**：用 `IAudioClient` + `AUDCLNT_STREAMFLAGS_LOOPBACK`，单应用用 `ActivateAudioInterfaceAsync("VAD\\Process_Loopback")`，不引第三方音频库；设备回环支持 float32 / int16 / int32 混合格式，进程回环自动转换为 48 kHz 双声道 16-bit PCM。
 - 🎛️ **托盘菜单**：OpenRGB 托盘菜单里有 `Audio Flash → 启动闪烁 / 停止闪烁`。
-- 📦 **依赖极少**：只依赖 Qt Core/Gui/Widgets 和 Win32 自带库（ole32、user32、gdi32、ws2_32）。
+- 📦 **依赖极少**：只依赖 Qt Core/Gui/Widgets 和 Win32 自带库（ole32、user32、gdi32、ws2_32、mmdevapi）。
 
 ---
 
 ## 工作原理
 
 ```
-WASAPI Loopback（默认播放设备）
-        │  IAudioCaptureClient 每包取 PCM（~20ms 一块）
+音频源（默认播放设备 / 指定设备 / 单应用进程回环 / 采集设备）
+        │  WASAPI IAudioCaptureClient 每包取 PCM（~20ms 一块）
         ▼
 RMS 响度 ──► 慢速峰值 peak（τ=1.8s）──► level = rms/peak ──► 基础亮度 base（「音乐底亮」）
         └──► 慢速平均 avg （τ=0.8s）──► ratio = rms/avg  ──► 重音触发 onset（「灵敏度」）
@@ -78,11 +80,26 @@ OpenRGB 中所有支持 Direct 模式的控制器（主板板载 + ARGB 插针�
 | `ONSET_RANGE` | 0.5 | 越过触发比值到全亮所需增量 |
 | `GAMMA` | 1.35 | 亮度曲线，越大亮暗对比越强 |
 
+### 音频源类型
+
+`AudioCapture::ListSources()` 每次打开面板或点「刷新」时扫描并填进下拉框：
+
+| 下拉框条目 | 内部 id | 采集方式 |
+|---|---|---|
+| 默认播放设备（自动跟随） | `""`（空） | 每次打开 / 设备失效时重新取默认播放设备，做 WASAPI Loopback；换耳机、蓝牙音箱自动跟随 |
+| 🔊 某个播放设备 | 设备 id（`{0.0.0...}`） | 对该指定播放设备做 Loopback，即使它不是系统默认设备 |
+| 🎵 某个应用（仅此应用） | `app:<PID>` | 进程回环（`ActivateAudioInterfaceAsync` + `VAD\Process_Loopback`），只采集该进程及其子进程的输出，自动转 48 kHz 立体声 16-bit PCM |
+| 🎤 某个采集设备 | 设备 id（`{0.0.1...}`） | 普通共享模式采集（麦克风 / 线路输入），不做 Loopback |
+
+- 应用列表来自当前所有活动播放设备上的音频会话（`IAudioSessionManager2`），按进程去重，显示 exe 文件名（如 `cloudmusic.exe（仅此应用）`）。应用要先播放过声音、创建了音频会话，才会出现在列表里。
+- 应用退出后状态栏会显示「(应用已退出，等待重新打开)」，采集线程每 0.5 秒重试；由于保存的是 `app:<PID>`，**应用重启后 PID 会变**，需要点「刷新」重新选择该应用。
+- 设备打开失败 / 被拔出时会显示「(音频设备不可用)」并自动重试，不会让采集线程退出。
+
 ---
 
 ## 环境要求
 
-- **Windows 10 / 11 64 位**（WASAPI Loopback）。
+- **Windows 11 / Windows 10 64 位**（WASAPI Loopback；单应用进程回环需要系统提供 `ActivateAudioInterfaceAsync` 进程回环 API，已在 Windows 11 测试）。
 - **OpenRGB 1.1**（插件 API v5，`OPENRGB_PLUGIN_API_VERSION = 5`）。更老的 OpenRGB（0.9 / 1.0）插件 API 版本不同，ABI 不兼容，**不要混用**。
 - **OpenRGB 以 GUI 模式运行**（`OpenRGB.exe` 或 `OpenRGB.exe --server`）。纯 `--server` 无窗口模式**不会**扫描加载插件。
 - 编译需要：**Qt 6.8.x msvc2022_64**（含 qmake/moc）+ **MSVC 2022 Build Tools**（vcvarsall.bat / nmake）。官方 OpenRGB 1.1 也是用 Qt 6.8.3 + MSVC 2022 构建，用同一套能保证 ABI 一致。
@@ -157,7 +174,9 @@ nmake
 | **音乐底亮** | 0–80%，持续播放时保留的基础亮度，默认 30% |
 | **静音底光** | 0–20%，完全无声时的底光，默认 4% |
 | **实时电平 / 百分比** | 当前响度包络电平 + 实际输出亮度百分比 |
-| **状态** | 控制的设备名与灯珠总数、当前音频源设备名 |
+| **状态** | 控制的设备名与灯珠总数、当前采集源（`当前采集：...`） |
+| **音频源** | 下拉选择采集源：默认播放设备（自动跟随）/ 指定播放设备 / 某个应用（仅此应用）/ 麦克风等采集设备；切换立即生效并保存 |
+| **刷新** | 重新扫描音频设备与当前有音频会话的应用（新打开的音乐软件点一下刷新就会出现） |
 | **启动闪烁 / 停止闪烁** | 开始 / 停止音频联动（启动时才会把控制器切到 Direct 模式并开始写灯） |
 
 - 所有修改实时生效，并自动保存。
@@ -190,6 +209,7 @@ OpenRGB 系统托盘图标右键菜单中有：
 | `decay` | double | 0.05–0.50 | `0.14` |
 | `base_level` | int | 0–80 | `30` |
 | `min_brightness` | int | 0–20 | `4` |
+| `audio_source_id` | string | `""`（默认播放设备）/ 设备 id / `app:<PID>` | `""` |
 
 - 面板上每次改动都会实时 `SetSettings` + `SaveSettings`；OpenRGB 退出（插件 `Unload`）时也会再保存一次。
 - 想恢复默认：关掉 OpenRGB，删掉 OpenRGB.json 里 `AudioFlashPlugin` 对应的设置项（或把字段删掉），再启动 OpenRGB。
@@ -202,6 +222,8 @@ OpenRGB 系统托盘图标右键菜单中有：
 - **闪得太频繁、累**：降低「灵敏度」、把「闪烁回落」调小（如 0.08s 让闪一下就灭）、降低「音乐底亮」。
 - **闪得不够明显**：提高「音乐底亮」到 40–50%；确认「最大亮度」是 100%；改 `GAMMA`（源码里）。
 - **只想要固定颜色**：模式选「固定颜色」，调「最大亮度」。
+- **只想让某个软件的声音触发**：先让该软件播放一下声音，在「音频源」下拉框里选 `🎵 xxx.exe（仅此应用）`；新开的应用没出现在列表里就点「刷新」。
+- **只想让某个音箱 / 显示器发声时才闪**：音频源里直接选对应播放设备（`🔊 ...`），不用改系统默认设备。
 - **ARGB 风扇不亮 / 只亮一部分**：ARGB 插针不能自动探测灯珠数。在 OpenRGB 的 **Zone Initialization / 编辑设备** 里填实际灯珠数；本插件的单色闪烁只要求区大小 ≥ 实际灯珠数，整区同色所以填大也没关系。
 - **想改闪烁算法**：见[工作原理](#工作原理)；常量在 `src/AudioFlashTab.cpp` 顶部。
 
@@ -219,7 +241,13 @@ A：OpenRGB 没检测到支持 Direct 模式的设备，或设备被隐藏了。
 A：电平在动说明音频采集正常。检查：① 设备是否在列表里（状态栏有「N 颗灯珠」）；② 其他灯控软件是否在抢（关掉 GCC RGB Fusion 等）；③ 模式是不是误选了「关闭」。
 
 **Q：实时电平条不动？**
-A：确认系统有声音输出到**当前默认播放设备**（状态栏「音频源」显示的就是它）；Windows 音量合成器没把程序静音；声音插件会自动跟随默认设备切换（默认播放设备换到耳机/蓝牙后约 1 秒内自动重开采集）。
+A：先看状态栏「当前采集」：选「默认播放设备」时，确认系统声音确实输出到默认播放设备（Windows 音量合成器里看得到电平）；选「某应用」时，确认那个应用正在播放、没被静音，而且没有退出（退出后状态栏会显示「应用已退出，等待重新打开」）。换了默认设备 / 应用重启后如果不对，点「刷新」重新选一次。
+
+**Q：选了「仅此应用」，但换了个音乐软件 / 重启了应用就不闪了？**
+A：应用源保存的是 `app:<PID>`，应用重启后 PID 会变。点「刷新」重新扫描，在下拉框里重新选一次新出现的 `xxx.exe（仅此应用）` 即可；只想跟随系统整体的声音就选回「默认播放设备（自动跟随）」。
+
+**Q：单应用采集对浏览器 / 游戏有效吗？**
+A：有效。进程回环使用 `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`，会包含目标进程的整个子进程树（例如浏览器里真正出声的音频进程、游戏的子进程），不需要手动找子进程 PID。
 
 **Q：ARGB 风扇不亮？**
 A：这些 zone 在 OpenRGB 里默认 LED 数量是 0 时不会被插件点亮（插件只写每个 zone 现有的 LED）。在 OpenRGB 里给 ARGB zone 设置灯珠数量即可。
@@ -251,7 +279,7 @@ openrgb-audio-flash-plugin/
 ├── src/
 │   ├── AudioFlashPlugin.h / .cpp   OpenRGB 插件入口（PluginInfo、Load/Unload、托盘菜单、设备刷新）
 │   ├── AudioFlashTab.h / .cpp      UI + 效果线程（Qt 控件 + 闪烁算法）
-│   ├── AudioCapture.h / .cpp       WASAPI Loopback 采集（默认输出设备，thread-local 状态）
+│   ├── AudioCapture.h / .cpp       WASAPI 采集（默认/指定设备回环、单应用进程回环、采集设备；COM RAII 封装）
 │   ├── AudioFlashPlugin.json       Q_PLUGIN_METADATA 元数据
 │   └── AudioFlashPlugin.pro        qmake 工程文件
 ├── sdk/                            OpenRGB 1.1 插件 SDK 头文件（vendored）
@@ -278,6 +306,7 @@ openrgb-audio-flash-plugin/
 - 仅支持 OpenRGB 插件 API v5（OpenRGB 1.0 / 1.1）；OpenRGB 版本升级导致 API 变化时可能需要重新编译。
 - 整条灯带同一颜色（不支持逐灯珠频谱/流水；那类效果请用 OpenRGB Effects Plugin）。
 - 控制所有支持 Direct 模式的设备；不支持按设备分别设色。可在 OpenRGB 隐藏设备来排除。
+- 「仅此应用」音频源保存为 `app:<PID>`，被选应用重启后 PID 变化会进入等待状态，需要点「刷新」重新选择；不能跨重启自动按 exe 名匹配（同名多实例时也无法区分）。
 - 已测试组合：Windows 11 + Qt 6.8.3 msvc2022_64 + MSVC 2022 Build Tools + OpenRGB 1.1 + 技嘉 Z890M AORUS ELITE WIFI7 ICE。
 - 不是 OpenRGB 官方项目，与 OpenRGB 开发者无关。
 

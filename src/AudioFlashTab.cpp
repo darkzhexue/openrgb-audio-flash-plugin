@@ -109,6 +109,7 @@ void AudioFlashTab::LoadSettings()
         if(j.contains("decay") && j["decay"].is_number())                   settings.decay          = j["decay"].get<double>();
         if(j.contains("base_level") && j["base_level"].is_number())         settings.base_level     = j["base_level"].get<int>();
         if(j.contains("min_brightness") && j["min_brightness"].is_number()) settings.min_brightness = j["min_brightness"].get<int>();
+        if(j.contains("audio_source_id") && j["audio_source_id"].is_string()) settings.audio_source_id = j["audio_source_id"].get<std::string>();
     }
     catch(...)
     {
@@ -129,8 +130,9 @@ void AudioFlashTab::SaveSettings()
         j["max_brightness"] = settings.max_brightness;
         j["sensitivity"]    = settings.sensitivity;
         j["decay"]          = settings.decay;
-        j["base_level"]     = settings.base_level;
-        j["min_brightness"] = settings.min_brightness;
+        j["base_level"]       = settings.base_level;
+        j["min_brightness"]   = settings.min_brightness;
+        j["audio_source_id"]  = settings.audio_source_id;
     }
     AudioFlashPlugin::api->SetSettings("AudioFlashPlugin", j);
     AudioFlashPlugin::api->SaveSettings();
@@ -232,6 +234,18 @@ void AudioFlashTab::Start()
 
     ResolveControllers();
     SetDirectMode();
+
+    /*-----------------------------------------------------*\
+    | Apply the selected audio source before starting        |
+    \*-----------------------------------------------------*/
+    {
+        std::string id;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex);
+            id = settings.audio_source_id;
+        }
+        capture.SetSourceId(id);
+    }
 
     capture.Start();
     effect_thread = std::thread(&AudioFlashTab::EffectLoop, this);
@@ -413,7 +427,132 @@ void AudioFlashTab::RefreshStatus()
                         .arg(device_led_count.load()));
 
     std::string audio_name = capture.GetDeviceName();
-    audio_label->setText("音频源：" + (audio_name.empty() ? QString("—") : QString::fromStdString(audio_name)));
+    audio_label->setText("当前采集：" + (audio_name.empty() ? QString("—") : QString::fromStdString(audio_name)));
+}
+
+/*---------------------------------------------------------*\
+| Audio source combo: fill with all available endpoints      |
+\*---------------------------------------------------------*/
+void AudioFlashTab::PopulateAudioSources()
+{
+    if(source_box == nullptr)
+    {
+        return;
+    }
+
+    std::string selected_id;
+    {
+        std::lock_guard<std::mutex> lock(settings_mutex);
+        selected_id = settings.audio_source_id;
+    }
+
+    QSignalBlocker blocker(source_box);
+    source_box->clear();
+
+    /*-----------------------------------------------------*\
+    | First entry: follow the default playback device        |
+    \*-----------------------------------------------------*/
+    source_box->addItem("默认播放设备（自动跟随）", QString(""));
+
+    std::vector<AudioSourceInfo> sources = AudioCapture::ListSources();
+
+    /*-----------------------------------------------------*\
+    | Render loopback devices (what you actually hear)       |
+    \*-----------------------------------------------------*/
+    for(const AudioSourceInfo& s : sources)
+    {
+        if(s.kind == 0)
+        {
+            QString label = QString("🔊 %1").arg(QString::fromStdString(s.name));
+            if(s.is_default)
+            {
+                label += "（当前默认）";
+            }
+            source_box->addItem(label, QString::fromStdString(s.id));
+        }
+    }
+
+    /*-----------------------------------------------------*\
+    | Applications with an audio session (only their audio) |
+    \*-----------------------------------------------------*/
+    bool has_app = false;
+    for(const AudioSourceInfo& s : sources)
+    {
+        if(s.kind == 2)
+        {
+            if(!has_app)
+            {
+                has_app = true;
+                source_box->insertSeparator(source_box->count());
+            }
+            source_box->addItem(QString("🎵 %1（仅此应用）")
+                                    .arg(QString::fromStdString(s.name)),
+                                QString::fromStdString(s.id));
+        }
+    }
+
+    /*-----------------------------------------------------*\
+    | Capture devices (microphones / line-in)                |
+    \*-----------------------------------------------------*/
+    bool has_cap = false;
+    for(const AudioSourceInfo& s : sources)
+    {
+        if(s.kind == 1)
+        {
+            if(!has_cap)
+            {
+                has_cap = true;
+                source_box->insertSeparator(source_box->count());
+            }
+            source_box->addItem(QString("🎤 %1").arg(QString::fromStdString(s.name)),
+                                QString::fromStdString(s.id));
+        }
+    }
+
+    /*-----------------------------------------------------*\
+    | Restore selection; if the saved source vanished, fall  |
+    | back to "默认播放设备" (index 0).                      |
+    \*-----------------------------------------------------*/
+    int idx = source_box->findData(QString::fromStdString(selected_id));
+    if(idx < 0)
+    {
+        idx = 0;
+        std::lock_guard<std::mutex> lock(settings_mutex);
+        settings.audio_source_id.clear();
+    }
+    source_box->setCurrentIndex(idx);
+}
+
+void AudioFlashTab::RefreshAudioSources()
+{
+    /*-----------------------------------------------------*\
+    | Re-scan endpoints and keep the current selection if    |
+    | the device is still present.                           |
+    \*-----------------------------------------------------*/
+    std::string current;
+    if(source_box != nullptr && source_box->currentIndex() >= 0)
+    {
+        current = source_box->currentData().toString().toStdString();
+    }
+    {
+        std::lock_guard<std::mutex> lock(settings_mutex);
+        settings.audio_source_id = current;
+    }
+    PopulateAudioSources();
+
+    /*-----------------------------------------------------*\
+    | If the selected source disappeared, the combo fell     |
+    | back to the default device: tell the capture thread    |
+    | and persist the change.                                |
+    \*-----------------------------------------------------*/
+    std::string after = (source_box != nullptr && source_box->currentIndex() >= 0)
+                        ? source_box->currentData().toString().toStdString()
+                        : std::string();
+    if(after != current)
+    {
+        capture.SetSourceId(after);
+        SaveSettings();
+    }
 }
 
 /*---------------------------------------------------------*\
@@ -534,10 +673,29 @@ void AudioFlashTab::BuildUi()
     status_layout->addLayout(meter_row);
 
     conn_label = new QLabel("OpenRGB：连接中…", status_group);
-    audio_label = new QLabel("音频源：—", status_group);
+    audio_label = new QLabel("当前采集：—", status_group);
     status_layout->addWidget(conn_label);
     status_layout->addWidget(audio_label);
+
+    /*-----------------------------------------------------*\
+    | Audio source selector                                  |
+    \*-----------------------------------------------------*/
+    QHBoxLayout* source_row = new QHBoxLayout();
+    source_row->addWidget(new QLabel("音频源：", status_group));
+    source_box = new QComboBox(status_group);
+    source_box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    source_row->addWidget(source_box, 1);
+    source_refresh = new QPushButton("刷新", status_group);
+    source_refresh->setFixedWidth(52);
+    source_row->addWidget(source_refresh);
+    status_layout->addLayout(source_row);
+
     root->addWidget(status_group);
+
+    /*-----------------------------------------------------*\
+    | Fill the audio source list now that widgets exist      |
+    \*-----------------------------------------------------*/
+    PopulateAudioSources();
 
     hint_label = new QLabel("点「启动闪烁」后灯光才会跟随音乐。", this);
     hint_label->setStyleSheet("color: #888;");
@@ -569,6 +727,22 @@ void AudioFlashTab::BuildUi()
             Stop();
             hint_label->setText("已停止：灯光已关闭。");
         }
+    });
+
+    connect(source_box, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int)
+    {
+        std::string id = source_box->currentData().toString().toStdString();
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex);
+            settings.audio_source_id = id;
+        }
+        capture.SetSourceId(id);
+        SaveSettings();
+    });
+
+    connect(source_refresh, &QPushButton::clicked, this, [this]()
+    {
+        RefreshAudioSources();
     });
 
     connect(mode_box, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int)

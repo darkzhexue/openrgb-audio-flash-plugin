@@ -37,5 +37,5 @@ SOURCES += \
 #---------------------------------------------------------#
 win32 {
     DEFINES += WIN32 _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX
-    LIBS += -lole32 -luser32 -lgdi32 -lws2_32
+    LIBS += -lole32 -luser32 -lgdi32 -lws2_32 -lmmdevapi
 }

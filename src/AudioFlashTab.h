@@ -40,6 +40,7 @@ struct AudioFlashSettings
     double      decay           = 0.14;        /* seconds, 0.05..0.50                       */
     int         base_level      = 30;          /* 0..80 %                                   */
     int         min_brightness  = 4;           /* 0..20 %                                   */
+    std::string audio_source_id;               /* "" = follow default playback device       */
 };
 
 class AudioFlashTab : public QWidget
@@ -72,6 +73,10 @@ private:
 public slots:
     void    RefreshControllers();
     void    RefreshStatus();
+    void    RefreshAudioSources();
+
+private:
+    void    PopulateAudioSources();
 
 private:
 
@@ -127,6 +132,8 @@ private:
     QLabel*         meter_value      = nullptr;
     QLabel*         conn_label       = nullptr;
     QLabel*         audio_label      = nullptr;
+    QComboBox*      source_box       = nullptr;
+    QPushButton*    source_refresh   = nullptr;
     QLabel*         hint_label       = nullptr;
     QPushButton*    start_btn        = nullptr;
     QPushButton*    stop_btn         = nullptr;
