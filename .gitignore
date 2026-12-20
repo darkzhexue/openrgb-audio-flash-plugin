@@ -1,0 +1,14 @@
+# Qt / qmake build artifacts
+Makefile
+Makefile.Debug
+Makefile.Release
+.qmake.stash
+*.pro.user
+_intermediate/
+release/
+debug/
+*.obj
+*.dll
+*.pdb
+*.ilk
+*.log
