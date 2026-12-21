@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 
 #define FLASH_LOG_INFO(...)     if(AudioFlashPlugin::api) { AudioFlashPlugin::api->LogEntry(__FILE__, __LINE__, 3 /* LL_INFO */, __VA_ARGS__); }
 
@@ -51,11 +52,27 @@ static QString ColorCss(int r, int g, int b)
     return(QString("background:%1; border:1px solid #444;").arg(ColorHex(r, g, b)));
 }
 
+static std::string LowerAscii(std::string s)
+{
+    for(char& c : s)
+    {
+        if(c >= 'A' && c <= 'Z')
+        {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return(s);
+}
+
 AudioFlashTab::AudioFlashTab(QWidget* parent)
     : QWidget(parent)
 {
-    BuildUi();
+    /*-----------------------------------------------------*\
+    | Load settings before building the UI so the widgets    |
+    | (audio source combo, sliders) show the saved values.   |
+    \*-----------------------------------------------------*/
     LoadSettings();
+    BuildUi();
 
     for(unsigned int i = 0; i < mode_box->count(); i++)
     {
@@ -73,11 +90,37 @@ AudioFlashTab::AudioFlashTab(QWidget* parent)
     ui_timer = new QTimer(this);
     connect(ui_timer, &QTimer::timeout, this, &AudioFlashTab::RefreshStatus);
     ui_timer->start(80);
+
+    /*-----------------------------------------------------*\
+    | Resume flashing automatically if it was running when   |
+    | OpenRGB last closed. Give OpenRGB a moment to finish   |
+    | initialising devices first.                            |
+    \*-----------------------------------------------------*/
+    bool should_auto_start = false;
+    {
+        std::lock_guard<std::mutex> lock(settings_mutex);
+        should_auto_start = settings.auto_start;
+    }
+    if(should_auto_start)
+    {
+        QTimer::singleShot(700, this, [this]()
+        {
+            bool should_start = false;
+            {
+                std::lock_guard<std::mutex> lock(settings_mutex);
+                should_start = settings.auto_start;
+            }
+            if(should_start && !effect_running)
+            {
+                Start();
+            }
+        });
+    }
 }
 
 AudioFlashTab::~AudioFlashTab()
 {
-    Stop();
+    StopEffect();
 }
 
 /*---------------------------------------------------------*\
@@ -110,6 +153,26 @@ void AudioFlashTab::LoadSettings()
         if(j.contains("base_level") && j["base_level"].is_number())         settings.base_level     = j["base_level"].get<int>();
         if(j.contains("min_brightness") && j["min_brightness"].is_number()) settings.min_brightness = j["min_brightness"].get<int>();
         if(j.contains("audio_source_id") && j["audio_source_id"].is_string()) settings.audio_source_id = j["audio_source_id"].get<std::string>();
+        if(j.contains("auto_start") && j["auto_start"].is_boolean())         settings.auto_start      = j["auto_start"].get<bool>();
+
+        /*-------------------------------------------------*\
+        | Migrate the old "app:<pid>" source id to           |
+        | "appname:<exe>" so it survives app restarts.       |
+        \*-----------------------------------------------------*/
+        if(settings.audio_source_id.rfind("app:", 0) == 0)
+        {
+            const char* start = settings.audio_source_id.c_str() + 4;
+            char* end = nullptr;
+            unsigned long pid = strtoul(start, &end, 10);
+            if(end != start && pid != 0)
+            {
+                std::string exe = AudioCapture::GetProcessNameUtf8(static_cast<unsigned int>(pid));
+                if(!exe.empty())
+                {
+                    settings.audio_source_id = "appname:" + LowerAscii(exe);
+                }
+            }
+        }
     }
     catch(...)
     {
@@ -133,6 +196,7 @@ void AudioFlashTab::SaveSettings()
         j["base_level"]       = settings.base_level;
         j["min_brightness"]   = settings.min_brightness;
         j["audio_source_id"]  = settings.audio_source_id;
+        j["auto_start"]       = settings.auto_start;
     }
     AudioFlashPlugin::api->SetSettings("AudioFlashPlugin", j);
     AudioFlashPlugin::api->SaveSettings();
@@ -250,10 +314,25 @@ void AudioFlashTab::Start()
     capture.Start();
     effect_thread = std::thread(&AudioFlashTab::EffectLoop, this);
 
+    /*-----------------------------------------------------*\
+    | Remember that the effect should start automatically    |
+    | the next time OpenRGB launches.                        |
+    \*-----------------------------------------------------*/
+    {
+        std::lock_guard<std::mutex> lock(settings_mutex);
+        settings.auto_start = true;
+    }
+    SaveSettings();
+
+    if(hint_label != nullptr)
+    {
+        hint_label->setText("已启动：灯光正在跟随音乐闪烁。");
+    }
+
     FLASH_LOG_INFO("[AudioFlashPlugin] effect started");
 }
 
-void AudioFlashTab::Stop()
+void AudioFlashTab::StopEffect()
 {
     if(!effect_running.exchange(false))
     {
@@ -276,6 +355,31 @@ void AudioFlashTab::Stop()
     }
 
     FLASH_LOG_INFO("[AudioFlashPlugin] effect stopped");
+}
+
+void AudioFlashTab::Stop()
+{
+    StopEffect();
+
+    /*-----------------------------------------------------*\
+    | Explicit stop: do not auto-start on the next launch.   |
+    \*-----------------------------------------------------*/
+    {
+        std::lock_guard<std::mutex> lock(settings_mutex);
+        settings.auto_start = false;
+    }
+    SaveSettings();
+
+    if(hint_label != nullptr)
+    {
+        hint_label->setText("已停止：灯光已关闭。");
+    }
+}
+
+void AudioFlashTab::Shutdown()
+{
+    StopEffect();
+    SaveSettings();
 }
 
 /*---------------------------------------------------------*\
@@ -476,19 +580,43 @@ void AudioFlashTab::PopulateAudioSources()
     | Applications with an audio session (only their audio) |
     \*-----------------------------------------------------*/
     bool has_app = false;
+    bool selected_app_present = false;
+
+    auto ensure_app_separator = [&]()
+    {
+        if(!has_app)
+        {
+            has_app = true;
+            source_box->insertSeparator(source_box->count());
+        }
+    };
+
     for(const AudioSourceInfo& s : sources)
     {
         if(s.kind == 2)
         {
-            if(!has_app)
+            ensure_app_separator();
+            if(s.id == selected_id)
             {
-                has_app = true;
-                source_box->insertSeparator(source_box->count());
+                selected_app_present = true;
             }
             source_box->addItem(QString("🎵 %1（仅此应用）")
                                     .arg(QString::fromStdString(s.name)),
                                 QString::fromStdString(s.id));
         }
+    }
+
+    /*-----------------------------------------------------*\
+    | Keep a saved app source selectable even when that app  |
+    | is not running right now; capture will bind to it as   |
+    | soon as it starts.                                     |
+    \*-----------------------------------------------------*/
+    if(!selected_app_present && selected_id.rfind("appname:", 0) == 0)
+    {
+        ensure_app_separator();
+        QString exe = QString::fromStdString(selected_id.substr(8));
+        source_box->addItem(QString("🎵 %1（仅此应用）").arg(exe),
+                            QString::fromStdString(selected_id));
     }
 
     /*-----------------------------------------------------*\
@@ -553,6 +681,12 @@ void AudioFlashTab::RefreshAudioSources()
         capture.SetSourceId(after);
         SaveSettings();
     }
+
+    /*-----------------------------------------------------*\
+    | Force the capture thread to re-open the source so a    |
+    | restarted app is re-bound to its new process.          |
+    \*-----------------------------------------------------*/
+    capture.Refresh();
 }
 
 /*---------------------------------------------------------*\
@@ -697,7 +831,14 @@ void AudioFlashTab::BuildUi()
     \*-----------------------------------------------------*/
     PopulateAudioSources();
 
-    hint_label = new QLabel("点「启动闪烁」后灯光才会跟随音乐。", this);
+    bool will_auto_start = false;
+    {
+        std::lock_guard<std::mutex> lock(settings_mutex);
+        will_auto_start = settings.auto_start;
+    }
+    hint_label = new QLabel(will_auto_start
+                            ? "正在自动启动…"
+                            : "点「启动闪烁」后灯光才会跟随音乐。", this);
     hint_label->setStyleSheet("color: #888;");
     root->addWidget(hint_label);
 
@@ -714,19 +855,11 @@ void AudioFlashTab::BuildUi()
     /*---------------- Wiring ----------------*/
     connect(start_btn, &QPushButton::clicked, this, [this]()
     {
-        if(!effect_running)
-        {
-            Start();
-            hint_label->setText("已启动：灯光正在跟随音乐闪烁。");
-        }
+        Start();
     });
     connect(stop_btn, &QPushButton::clicked, this, [this]()
     {
-        if(effect_running)
-        {
-            Stop();
-            hint_label->setText("已停止：灯光已关闭。");
-        }
+        Stop();
     });
 
     connect(source_box, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int)

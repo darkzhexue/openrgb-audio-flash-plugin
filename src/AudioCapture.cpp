@@ -28,11 +28,13 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
 #include <audioclientactivationparams.h>
+#include <tlhelp32.h>
 
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <map>
 #include <memory>
 #include <vector>
@@ -176,6 +178,35 @@ namespace
         return(id);
     }
 
+    std::string ToLowerAscii(std::string s)
+    {
+        for(char& c : s)
+        {
+            if(c >= 'A' && c <= 'Z')
+            {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        return(s);
+    }
+
+    std::wstring Utf8ToWide(const std::string& s)
+    {
+        std::wstring out;
+        if(s.empty())
+        {
+            return(out);
+        }
+        int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        if(len > 1)
+        {
+            std::vector<wchar_t> buf(static_cast<size_t>(len));
+            MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, buf.data(), len);
+            out = buf.data();
+        }
+        return(out);
+    }
+
     bool ParseAppSource(const std::string& source_id, DWORD& pid_out)
     {
         if(source_id.rfind("app:", 0) != 0)
@@ -193,6 +224,22 @@ namespace
         return(true);
     }
 
+    bool ParseAppNameSource(const std::string& source_id, std::string& exe_lower_out)
+    {
+        const char* prefix = "appname:";
+        if(source_id.rfind(prefix, 0) != 0)
+        {
+            return(false);
+        }
+        std::string exe = ToLowerAscii(source_id.substr(std::strlen(prefix)));
+        if(exe.empty())
+        {
+            return(false);
+        }
+        exe_lower_out = exe;
+        return(true);
+    }
+
     bool ProcessAlive(DWORD pid)
     {
         HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -203,6 +250,123 @@ namespace
         DWORD wait = WaitForSingleObject(h, 0);
         CloseHandle(h);
         return(wait == WAIT_TIMEOUT);
+    }
+
+    /*-----------------------------------------------------*\
+    | Resolve an executable name to a process id. Prefer a  |
+    | process that currently owns an audio session (handles |
+    | multi-process apps where only one process plays audio)|
+    | and fall back to any running process with that name.  |
+    \*-----------------------------------------------------*/
+    DWORD FindAppPidByName(const std::string& exe_lower)
+    {
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator),
+                                      nullptr,
+                                      CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator),
+                                      enumerator.PutVoid());
+        if(SUCCEEDED(hr) && enumerator)
+        {
+            ComPtr<IMMDeviceCollection> collection;
+            if(SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.Put()))
+               && collection)
+            {
+                UINT count = 0;
+                collection->GetCount(&count);
+                for(UINT i = 0; i < count; i++)
+                {
+                    ComPtr<IMMDevice> dev;
+                    if(FAILED(collection->Item(i, dev.Put())) || !dev)
+                    {
+                        continue;
+                    }
+
+                    ComPtr<IAudioSessionManager2> mgr;
+                    if(FAILED(dev->Activate(__uuidof(IAudioSessionManager2),
+                                            CLSCTX_ALL,
+                                            nullptr,
+                                            mgr.PutVoid()))
+                       || !mgr)
+                    {
+                        continue;
+                    }
+
+                    ComPtr<IAudioSessionEnumerator> sessions;
+                    if(FAILED(mgr->GetSessionEnumerator(sessions.Put())) || !sessions)
+                    {
+                        continue;
+                    }
+
+                    int session_count = 0;
+                    if(FAILED(sessions->GetCount(&session_count)))
+                    {
+                        continue;
+                    }
+
+                    for(int s = 0; s < session_count; s++)
+                    {
+                        ComPtr<IAudioSessionControl> ctl;
+                        if(FAILED(sessions->GetSession(s, ctl.Put())) || !ctl)
+                        {
+                            continue;
+                        }
+                        ComPtr<IAudioSessionControl2> ctl2;
+                        if(FAILED(ctl->QueryInterface(__uuidof(IAudioSessionControl2), ctl2.PutVoid()))
+                           || !ctl2)
+                        {
+                            continue;
+                        }
+                        DWORD pid = 0;
+                        if(FAILED(ctl2->GetProcessId(&pid)) || pid == 0)
+                        {
+                            continue;
+                        }
+                        if(ToLowerAscii(AudioCapture::GetProcessNameUtf8(static_cast<unsigned int>(pid))) == exe_lower)
+                        {
+                            return(pid);
+                        }
+                    }
+                }
+            }
+        }
+
+        /*-------------------------------------------------*\
+        | No audio session yet: look for any process with    |
+        | this executable name (lowest pid = usually the     |
+        | main process).                                     |
+        \*-----------------------------------------------------*/
+        std::wstring exe_wide = Utf8ToWide(exe_lower);
+        if(exe_wide.empty())
+        {
+            return(0);
+        }
+
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if(snapshot == INVALID_HANDLE_VALUE)
+        {
+            return(0);
+        }
+
+        DWORD best = 0;
+        PROCESSENTRY32W entry;
+        entry.dwSize = sizeof(entry);
+        if(Process32FirstW(snapshot, &entry))
+        {
+            do
+            {
+                if(_wcsicmp(entry.szExeFile, exe_wide.c_str()) == 0)
+                {
+                    if(best == 0 || entry.th32ProcessID < best)
+                    {
+                        best = entry.th32ProcessID;
+                    }
+                }
+            }
+            while(Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+        return(best);
     }
 
     /*-----------------------------------------------------*\
@@ -750,6 +914,12 @@ std::string AudioCapture::GetSourceId()
     return(source_id);
 }
 
+void AudioCapture::Refresh()
+{
+    std::lock_guard<std::mutex> lock(src_mutex);
+    restart_gen++;
+}
+
 float AudioCapture::GetRms()
 {
     std::lock_guard<std::mutex> lock(rms_mutex);
@@ -854,9 +1024,10 @@ std::vector<AudioSourceInfo> AudioCapture::ListSources()
 
     /*-----------------------------------------------------*\
     | Applications with an audio session, across all active  |
-    | render endpoints. Deduplicated by process id.          |
+    | render endpoints. Deduplicated by executable name so   |
+    | multi-process apps appear once.                        |
     \*-----------------------------------------------------*/
-    std::map<unsigned int, std::string> apps;
+    std::map<std::string, AudioSourceInfo> apps;
 
     if(render_coll)
     {
@@ -912,28 +1083,32 @@ std::vector<AudioSourceInfo> AudioCapture::ListSources()
                 {
                     continue;
                 }
-                if(apps.find(static_cast<unsigned int>(pid)) != apps.end())
+
+                std::string exe = GetProcessNameUtf8(static_cast<unsigned int>(pid));
+                if(exe.empty())
                 {
                     continue;
                 }
 
-                std::string exe = GetProcessNameUtf8(static_cast<unsigned int>(pid));
-                if(!exe.empty())
+                std::string id = "appname:" + ToLowerAscii(exe);
+                if(apps.find(id) != apps.end())
                 {
-                    apps[static_cast<unsigned int>(pid)] = exe;
+                    continue;
                 }
+
+                AudioSourceInfo info;
+                info.kind    = 2;
+                info.app_pid = static_cast<unsigned int>(pid);
+                info.name    = exe;
+                info.id      = id;
+                apps[id]     = info;
             }
         }
     }
 
     for(const auto& kv : apps)
     {
-        AudioSourceInfo info;
-        info.kind    = 2;
-        info.app_pid = kv.first;
-        info.name    = kv.second;
-        info.id      = "app:" + std::to_string(kv.first);
-        out.push_back(info);
+        out.push_back(kv.second);
     }
 
     return(out);
@@ -990,6 +1165,8 @@ void AudioCapture::ThreadMain()
         current_id = source_id;
     }
 
+    DWORD current_app_pid = 0;      /* resolved pid for "appname:<exe>" sources */
+
     bool open_attempted = false;
     auto last_attempt = std::chrono::steady_clock::now();
     auto last_alive_check = std::chrono::steady_clock::now();
@@ -1000,7 +1177,7 @@ void AudioCapture::ThreadMain()
     while(running)
     {
         /*-------------------------------------------------*\
-        | Source changed from the UI: reopen                  |
+        | Source changed from the UI (or Refresh()): reopen   |
         \*-----------------------------------------------------*/
         {
             unsigned int gen;
@@ -1014,6 +1191,7 @@ void AudioCapture::ThreadMain()
             {
                 seen_gen = gen;
                 current_id = id;
+                current_app_pid = 0;
                 stream.Close();
                 open_attempted = false;
                 sum_sq = 0.0;
@@ -1035,14 +1213,48 @@ void AudioCapture::ThreadMain()
                 last_attempt = now;
 
                 DWORD app_pid = 0;
-                if(ParseAppSource(current_id, app_pid) && !ProcessAlive(app_pid))
+                std::string app_exe;
+                bool app_by_pid  = ParseAppSource(current_id, app_pid);
+                bool app_by_name = ParseAppNameSource(current_id, app_exe);
+                bool app_ready   = true;
+                std::string waiting_name;
+
+                if(app_by_name)
                 {
                     /*-----------------------------------------*\
-                    | Process loopback activation succeeds even  |
-                    | for a dead pid, so check before opening.   |
+                    | Resolve the exe name to the current process |
+                    | (PID changes every time the app restarts).  |
                     \*-----------------------------------------*/
+                    app_pid = FindAppPidByName(app_exe);
+                    if(app_pid == 0 || !ProcessAlive(app_pid))
+                    {
+                        app_pid = 0;
+                        current_app_pid = 0;
+                        app_ready = false;
+                        waiting_name = "应用 " + app_exe + "（未运行，等待启动）";
+                    }
+                    else
+                    {
+                        current_app_pid = app_pid;
+                    }
+                }
+                else if(app_by_pid)
+                {
+                    if(!ProcessAlive(app_pid))
+                    {
+                        /*-----------------------------------------*\
+                        | Process loopback activation succeeds even  |
+                        | for a dead pid, so check before opening.   |
+                        \*-----------------------------------------*/
+                        app_ready = false;
+                        waiting_name = "(应用已退出，等待重新打开)";
+                    }
+                }
+
+                if(!app_ready)
+                {
                     stream.Close();
-                    set_device_name("(应用已退出，等待重新打开)");
+                    set_device_name(waiting_name);
                     set_rms(0.0f);
                 }
                 else
@@ -1050,15 +1262,33 @@ void AudioCapture::ThreadMain()
                     std::string name;
                     if(stream.Open(current_id, name))
                     {
+                        if(app_by_name)
+                        {
+                            std::string display = GetProcessNameUtf8(static_cast<unsigned int>(app_pid));
+                            if(display.empty())
+                            {
+                                display = app_exe;
+                            }
+                            name = "应用 " + display + "（PID " + std::to_string(app_pid) + "）";
+                        }
                         set_device_name(name);
                         last_alive_check = now;
                     }
                     else
                     {
                         stream.Close();
-                        set_device_name(ParseAppSource(current_id, app_pid)
-                                        ? "(应用已退出，等待重新打开)"
-                                        : "(音频设备不可用)");
+                        if(app_by_name)
+                        {
+                            set_device_name("应用 " + app_exe + "（采集失败，重试中）");
+                        }
+                        else if(app_by_pid)
+                        {
+                            set_device_name("(应用已退出，等待重新打开)");
+                        }
+                        else
+                        {
+                            set_device_name("(音频设备不可用)");
+                        }
                         set_rms(0.0f);
                     }
                 }
@@ -1069,24 +1299,34 @@ void AudioCapture::ThreadMain()
 
         /*-------------------------------------------------*\
         | For application sources, detect when the target     |
-        | process exits and go back to waiting                |
+        | process exits and go back to waiting / re-resolve   |
         \*-----------------------------------------------------*/
-        if(current_id.rfind("app:", 0) == 0)
         {
-            auto now = std::chrono::steady_clock::now();
-            if((now - last_alive_check) >= std::chrono::milliseconds(500))
+            DWORD app_pid = 0;
+            std::string app_exe;
+            bool app_by_pid  = ParseAppSource(current_id, app_pid);
+            bool app_by_name = ParseAppNameSource(current_id, app_exe);
+
+            if(app_by_pid || app_by_name)
             {
-                last_alive_check = now;
-                DWORD app_pid = 0;
-                if(ParseAppSource(current_id, app_pid) && !ProcessAlive(app_pid))
+                auto now = std::chrono::steady_clock::now();
+                if((now - last_alive_check) >= std::chrono::milliseconds(500))
                 {
-                    stream.Close();
-                    open_attempted = false;
-                    sum_sq = 0.0;
-                    sample_cnt = 0.0;
-                    set_rms(0.0f);
-                    set_device_name("(应用已退出，等待重新打开)");
-                    continue;
+                    last_alive_check = now;
+                    DWORD pid_to_check = app_by_name ? current_app_pid : app_pid;
+                    if(pid_to_check == 0 || !ProcessAlive(pid_to_check))
+                    {
+                        stream.Close();
+                        open_attempted = false;
+                        current_app_pid = 0;
+                        sum_sq = 0.0;
+                        sample_cnt = 0.0;
+                        set_rms(0.0f);
+                        set_device_name(app_by_name
+                                        ? ("应用 " + app_exe + "（未运行，等待启动）")
+                                        : "(应用已退出，等待重新打开)");
+                        continue;
+                    }
                 }
             }
         }

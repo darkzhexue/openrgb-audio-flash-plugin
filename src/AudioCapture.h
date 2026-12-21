@@ -32,8 +32,8 @@ struct AudioSourceInfo
 {
     int          kind = 0;
     std::string  name;
-    std::string  id;            /* WMDevice id (kind 0/1); "app:<pid>" for apps */
-    unsigned int app_pid = 0;   /* process id (kind 2)                          */
+    std::string  id;            /* WMDevice id (kind 0/1); "appname:<exe>" (kind 2) */
+    unsigned int app_pid = 0;   /* process id (kind 2)                               */
     bool         is_default = false;
 };
 
@@ -53,10 +53,18 @@ public:
     /*-----------------------------------------------------*\
     | Select the capture source. Takes effect immediately    |
     | (capture restarts). Empty id = default playback device.|
-    | For application sources the id is "app:<pid>".         |
+    | Application sources: "appname:<exe>" (persistent,       |
+    | re-binds to the current process automatically) or the  |
+    | legacy "app:<pid>".                                    |
     \*-----------------------------------------------------*/
     void            SetSourceId(const std::string& id);
     std::string     GetSourceId();
+
+    /*-----------------------------------------------------*\
+    | Force the capture thread to re-open / re-resolve the   |
+    | current source (used by the "刷新" button).            |
+    \*-----------------------------------------------------*/
+    void            Refresh();
 
     /*-----------------------------------------------------*\
     | Enumerate: render/capture endpoints + running apps     |

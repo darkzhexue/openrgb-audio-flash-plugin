@@ -40,7 +40,8 @@ struct AudioFlashSettings
     double      decay           = 0.14;        /* seconds, 0.05..0.50                       */
     int         base_level      = 30;          /* 0..80 %                                   */
     int         min_brightness  = 4;           /* 0..20 %                                   */
-    std::string audio_source_id;               /* "" = follow default playback device       */
+    std::string audio_source_id;               /* "" = default device; "appname:<exe>" etc. */
+    bool        auto_start      = true;        /* start flashing when the plugin loads      */
 };
 
 class AudioFlashTab : public QWidget
@@ -52,10 +53,17 @@ public:
     ~AudioFlashTab();
 
     /*-----------------------------------------------------*\
-    | Called by the plugin                                  |
+    | Called by the plugin / tray / buttons. Start and Stop |
+    | also persist the auto-start preference.               |
     \*-----------------------------------------------------*/
     void    Start();
     void    Stop();
+
+    /*-----------------------------------------------------*\
+    | Called by the plugin on unload: stop the effect       |
+    | without clearing auto-start, and save settings.       |
+    \*-----------------------------------------------------*/
+    void    Shutdown();
 
     /*-----------------------------------------------------*\
     | Settings persistence                                  |
@@ -69,6 +77,7 @@ private:
     void    ApplyColorToUiLocked();
     void    UpdateSliderLabels();
     void    EffectLoop();
+    void    StopEffect();
 
 public slots:
     void    RefreshControllers();

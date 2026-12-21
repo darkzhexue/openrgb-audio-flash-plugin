@@ -22,8 +22,8 @@
 
 #define PLUGIN_NAME     "Audio Flash"
 #define PLUGIN_DESC     "Music-reactive beat flash with custom color (#66CCFF by default)"
-#define PLUGIN_VERSION  "1.0.0"
-#define PLUGIN_URL      "https://github.com/darkzhexue/openrgb-audio-flash"
+#define PLUGIN_VERSION  "1.1.0"
+#define PLUGIN_URL      "https://github.com/darkzhexue/openrgb-audio-flash-plugin"
 
 OpenRGBPluginAPIInterface* AudioFlashPlugin::api      = nullptr;
 std::atomic<bool>          AudioFlashPlugin::stopping{false};
@@ -142,8 +142,7 @@ void AudioFlashPlugin::Unload()
 {
     if(tab != nullptr)
     {
-        tab->SaveSettings();
-        tab->Stop();
+        tab->Shutdown();
         delete tab;
         tab = nullptr;
     }
