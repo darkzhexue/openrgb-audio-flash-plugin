@@ -12,12 +12,10 @@
 
 #pragma once
 
-#include <atomic>
-#include <mutex>
 #include <string>
-#include <thread>
 
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QLabel>
 #include <QLineEdit>
 #include <QProgressBar>
@@ -27,11 +25,13 @@
 #include <QWidget>
 
 #include "AudioCapture.h"
-#include "RGBControllerInterface.h"
+#include "LightingScene.h"
+
+class LightingEditor;
 
 struct AudioFlashSettings
 {
-    std::string mode            = "music";     /* music / static / off                      */
+    std::string mode            = "music";     /* music / static / off / timeline           */
     int         color_r         = 0x66;
     int         color_g         = 0xCC;
     int         color_b         = 0xFF;
@@ -74,10 +74,12 @@ public:
 private:
     void    BuildUi();
     void    ApplyColorToUi();
-    void    ApplyColorToUiLocked();
     void    UpdateSliderLabels();
-    void    EffectLoop();
+    void    EffectTick();
     void    StopEffect();
+    void    RebuildOutputLayers();
+    void    UpdateHint();
+    void    UpdateInputs(qint64 now, bool output);
 
 public slots:
     void    RefreshControllers();
@@ -93,32 +95,56 @@ private:
     | Settings                                              |
     \*-----------------------------------------------------*/
     AudioFlashSettings      settings;
-    std::mutex              settings_mutex;
+    std::vector<Lighting::Scene> saved_scenes;
+    int                     saved_scene = 0;
 
     /*-----------------------------------------------------*\
     | Audio + effect engine                                 |
     \*-----------------------------------------------------*/
     AudioCapture            capture;
-    std::thread             effect_thread;
-    std::atomic<bool>       effect_running{false};
+    QTimer*                 effect_timer = nullptr;
+    QElapsedTimer           input_clock;
+    QElapsedTimer           clock;
+    qint64                  last_frame = 0;
+    qint64                  scene_start = 0;
+    bool                    effect_running = false;
+    bool                    capture_active = false;
+    Lighting::Scene         output_scene;
+    Lighting::Inputs        inputs;
+    std::array<bool, 256>   keys_down{};
+    qint64                  last_input = 0;
+    qint64                  last_ambient = -1000;
 
     /*-----------------------------------------------------*\
-    | Shared display state (written by effect thread, read  |
-    | by the UI timer)                                      |
+    | Effect state                                          |
     \*-----------------------------------------------------*/
-    std::atomic<float>      meter_env{0.0f};
-    std::atomic<float>      out_brightness{0.0f};
-    std::atomic<int>        device_led_count{0};
+    double                  peak = 0.02;
+    double                  average = 0.0;
+    double                  meter_env = 0.0;
+    double                  out_brightness = 0.0;
+    int                     device_led_count = 0;
     std::string             status_device_text;
-    std::mutex              status_mutex;
 
     /*-----------------------------------------------------*\
     | Controllers selected for flashing                     |
     \*-----------------------------------------------------*/
-    std::vector<RGBControllerInterface*> controllers;
+    struct DeviceOutput
+    {
+        RGBControllerInterface* controller = nullptr;
+        Lighting::Device device;
+        int directMode = -1;
+        Lighting::Pixels previous;
+        Lighting::Pixels rendered;
+        std::vector<Lighting::Layer> layers;
+        bool legacy = false;
+        bool modePrepared = false;
+    };
+    std::vector<DeviceOutput> controllers;
+    unsigned int controller_revision = 0;
 
     void    ResolveControllers();
-    void    SetDirectMode();
+    bool    DevicesReady() const;
+    void    ApplyFrame(DeviceOutput& device, bool timeline, RGBColor legacyColor, qint64 time, double master);
 
     /*-----------------------------------------------------*\
     | UI widgets                                            |
@@ -147,4 +173,5 @@ private:
     QPushButton*    start_btn        = nullptr;
     QPushButton*    stop_btn         = nullptr;
     QTimer*         ui_timer         = nullptr;
+    LightingEditor* editor           = nullptr;
 };

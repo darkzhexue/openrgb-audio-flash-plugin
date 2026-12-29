@@ -12,19 +12,24 @@
 
 #include "AudioFlashTab.h"
 #include "AudioFlashPlugin.h"
+#include "LightingEditor.h"
 
 #include <QColorDialog>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QProgressBar>
+#include <QScrollArea>
+#include <QScreen>
 #include <QSignalBlocker>
+#include <QTabWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <windows.h>
 
 #define FLASH_LOG_INFO(...)     if(AudioFlashPlugin::api) { AudioFlashPlugin::api->LogEntry(__FILE__, __LINE__, 3 /* LL_INFO */, __VA_ARGS__); }
 
@@ -73,44 +78,34 @@ AudioFlashTab::AudioFlashTab(QWidget* parent)
     \*-----------------------------------------------------*/
     LoadSettings();
     BuildUi();
-
-    for(unsigned int i = 0; i < mode_box->count(); i++)
-    {
-        if(mode_box->itemData(i).toString().toStdString() == settings.mode)
-        {
-            mode_box->setCurrentIndex(int(i));
-            break;
-        }
-    }
+    if(output_scene.name.empty()) output_scene = editor->ActiveScene();
 
     ApplyColorToUi();
     UpdateSliderLabels();
     ResolveControllers();
+    UpdateHint();
+
+    effect_timer = new QTimer(this);
+    effect_timer->setTimerType(Qt::PreciseTimer);
+    effect_timer->setInterval(20);
+    connect(effect_timer, &QTimer::timeout, this, &AudioFlashTab::EffectTick);
+    effect_timer->start();
 
     ui_timer = new QTimer(this);
     connect(ui_timer, &QTimer::timeout, this, &AudioFlashTab::RefreshStatus);
     ui_timer->start(80);
+    input_clock.start();
 
     /*-----------------------------------------------------*\
     | Resume flashing automatically if it was running when   |
     | OpenRGB last closed. Give OpenRGB a moment to finish   |
     | initialising devices first.                            |
     \*-----------------------------------------------------*/
-    bool should_auto_start = false;
-    {
-        std::lock_guard<std::mutex> lock(settings_mutex);
-        should_auto_start = settings.auto_start;
-    }
-    if(should_auto_start)
+    if(settings.auto_start)
     {
         QTimer::singleShot(700, this, [this]()
         {
-            bool should_start = false;
-            {
-                std::lock_guard<std::mutex> lock(settings_mutex);
-                should_start = settings.auto_start;
-            }
-            if(should_start && !effect_running)
+            if(settings.auto_start && !effect_running)
             {
                 Start();
             }
@@ -137,7 +132,6 @@ void AudioFlashTab::LoadSettings()
     {
         return;
     }
-    std::lock_guard<std::mutex> lock(settings_mutex);
     try
     {
         if(j.contains("mode") && j["mode"].is_string())                     settings.mode            = j["mode"].get<std::string>();
@@ -154,6 +148,21 @@ void AudioFlashTab::LoadSettings()
         if(j.contains("min_brightness") && j["min_brightness"].is_number()) settings.min_brightness = j["min_brightness"].get<int>();
         if(j.contains("audio_source_id") && j["audio_source_id"].is_string()) settings.audio_source_id = j["audio_source_id"].get<std::string>();
         if(j.contains("auto_start") && j["auto_start"].is_boolean())         settings.auto_start      = j["auto_start"].get<bool>();
+        if(j.contains("active_scene") && j["active_scene"].is_number_integer()) saved_scene = j["active_scene"].get<int>();
+        if(j.contains("output_scene"))
+        {
+            auto output = Lighting::Decode(j["output_scene"]);
+            if(output) output_scene = std::move(*output);
+        }
+        if(j.contains("scenes") && j["scenes"].is_array())
+        {
+            for(const auto& value : j["scenes"])
+            {
+                if(saved_scenes.size() >= Lighting::MaxScenes) break;
+                auto scene = Lighting::Decode(value);
+                if(scene) saved_scenes.push_back(std::move(*scene));
+            }
+        }
 
         /*-------------------------------------------------*\
         | Migrate the old "app:<pid>" source id to           |
@@ -187,7 +196,6 @@ void AudioFlashTab::SaveSettings()
     }
     nlohmann::json j;
     {
-        std::lock_guard<std::mutex> lock(settings_mutex);
         j["mode"]           = settings.mode;
         j["color"]          = { settings.color_r, settings.color_g, settings.color_b };
         j["max_brightness"] = settings.max_brightness;
@@ -197,6 +205,13 @@ void AudioFlashTab::SaveSettings()
         j["min_brightness"]   = settings.min_brightness;
         j["audio_source_id"]  = settings.audio_source_id;
         j["auto_start"]       = settings.auto_start;
+        if(editor)
+        {
+            j["active_scene"] = editor->ActiveIndex();
+            j["scenes"] = nlohmann::json::array();
+            for(const auto& scene : editor->Scenes()) j["scenes"].push_back(Lighting::Encode(scene));
+            j["output_scene"] = Lighting::Encode(output_scene);
+        }
     }
     AudioFlashPlugin::api->SetSettings("AudioFlashPlugin", j);
     AudioFlashPlugin::api->SaveSettings();
@@ -207,307 +222,356 @@ void AudioFlashTab::SaveSettings()
 \*---------------------------------------------------------*/
 void AudioFlashTab::ResolveControllers()
 {
-    controllers.clear();
+    auto* api = AudioFlashPlugin::api;
+    if(!api) return;
 
-    if(AudioFlashPlugin::api == nullptr)
+    unsigned int revision;
     {
-        return;
+        std::lock_guard lock(AudioFlashPlugin::device_mutex);
+        if(AudioFlashPlugin::detecting) return;
+        revision = AudioFlashPlugin::device_revision;
     }
-
-    std::vector<RGBControllerInterface*> all = AudioFlashPlugin::api->GetRGBControllers();
-
-    for(RGBControllerInterface* controller : all)
+    auto all = api->GetRGBControllers();
+    std::lock_guard lock(AudioFlashPlugin::device_mutex);
+    if(revision != AudioFlashPlugin::device_revision) return;
+    all.erase(std::remove_if(all.begin(), all.end(), [](auto* device)
     {
-        if(controller == nullptr || controller->GetHidden())
-        {
-            continue;
-        }
+        return !device || device->GetHidden();
+    }), all.end());
 
-        /*-------------------------------------------------*\
-        | Only controllers that support Direct mode can be   |
-        | driven per-LED by the plugin                       |
-        \*-----------------------------------------------------*/
-        bool has_direct = false;
-        for(unsigned int i = 0; i < controller->GetModeCount(); i++)
+    auto devices = Lighting::DescribeDevices(all);
+    std::vector<DeviceOutput> updated;
+    device_led_count = 0;
+    for(size_t i = 0; i < devices.size(); ++i)
+    {
+        if(!devices[i].direct) continue;
+        DeviceOutput entry;
+        entry.controller = all[i];
+        entry.device = devices[i];
+        for(unsigned int m = 0; m < all[i]->GetModeCount(); ++m)
         {
-            if(controller->GetModeName(i) == "Direct")
+            if(all[i]->GetModeName(m) == "Direct")
             {
-                has_direct = true;
+                entry.directMode = int(m);
                 break;
             }
         }
-        if(!has_direct)
+        auto old = std::find_if(controllers.begin(), controllers.end(), [&](const DeviceOutput& item)
         {
-            continue;
+            return item.controller == entry.controller && item.device.key == entry.device.key
+                && controller_revision == revision;
+        });
+        if(old != controllers.end())
+        {
+            entry.previous = std::move(old->previous);
+            entry.legacy = old->legacy;
+            entry.modePrepared = old->modePrepared;
         }
+        entry.previous.resize(entry.device.leds.size());
+        entry.rendered.resize(entry.device.leds.size());
+        device_led_count += int(entry.device.leds.size());
+        updated.push_back(std::move(entry));
+    }
+    controllers = std::move(updated);
+    controller_revision = revision;
+    editor->SetDevices(std::move(devices));
+    RebuildOutputLayers();
 
-        controllers.push_back(controller);
+    status_device_text = controllers.empty() ? "未找到支持 Direct 模式的设备" : controllers.front().device.name;
+    if(controllers.size() > 1) status_device_text += " 等 " + std::to_string(controllers.size()) + " 个设备";
+    FLASH_LOG_INFO("[AudioFlashPlugin] resolved %d controller(s), %d LED(s)", int(controllers.size()), device_led_count);
+    for(const auto& entry : controllers)
+    {
+        FLASH_LOG_INFO("[AudioFlashPlugin] Direct: %s (%d LEDs)", entry.device.name.c_str(), int(entry.device.leds.size()));
+    }
+}
+
+bool AudioFlashTab::DevicesReady() const
+{
+    return !AudioFlashPlugin::detecting && controller_revision == AudioFlashPlugin::device_revision;
+}
+
+void AudioFlashTab::RebuildOutputLayers()
+{
+    for(auto& device : controllers)
+    {
+        device.layers = Lighting::Compile(output_scene, device.device);
+    }
+}
+
+void AudioFlashTab::ApplyFrame(DeviceOutput& entry, bool timeline, RGBColor legacyColor, qint64 time, double master)
+{
+    auto* device = entry.controller;
+    if(device->GetHidden() || device->GetLEDCount() != entry.rendered.size()) return;
+    if(!timeline)
+    {
+        if(!entry.modePrepared && device->GetActiveMode() != entry.directMode) device->SetActiveMode(entry.directMode);
+        entry.modePrepared = true;
+        device->SetAllColors(legacyColor);
+        device->UpdateLEDs();
+        std::fill(entry.previous.begin(), entry.previous.end(), std::nullopt);
+        entry.legacy = true;
+        return;
     }
 
-    int leds = 0;
-    for(RGBControllerInterface* controller : controllers)
+    entry.legacy = false;
+    Lighting::Render(entry.rendered, output_scene, entry.layers, time, master, out_brightness, inputs);
+    if(!entry.layers.empty() && !entry.modePrepared && device->GetActiveMode() != entry.directMode)
     {
-        leds += int(controller->GetLEDCount());
+        device->SetActiveMode(entry.directMode);
     }
-    device_led_count = leds;
-
+    entry.modePrepared = !entry.layers.empty();
+    bool changed = false;
+    for(unsigned int led = 0; led < entry.rendered.size(); ++led)
     {
-        std::lock_guard<std::mutex> lock(status_mutex);
-        if(controllers.empty())
+        auto next = entry.rendered[led];
+        auto& previous = entry.previous[led];
+        if(!next && !previous) continue;
+        RGBColor current = device->GetColor(led);
+        if(next)
         {
-            status_device_text = "未找到支持 Direct 模式的设备";
+            if(!previous) previous = current;
         }
         else
         {
-            status_device_text = controllers[0]->GetName();
-            if(controllers.size() > 1)
-            {
-                status_device_text += " 等 " + std::to_string(controllers.size()) + " 个设备";
-            }
+            next = previous;
+            previous.reset();
         }
-    }
-
-    FLASH_LOG_INFO("[AudioFlashPlugin] resolved %d controller(s), %d LED(s)",
-                   int(controllers.size()), leds);
-}
-
-void AudioFlashTab::SetDirectMode()
-{
-    for(RGBControllerInterface* controller : controllers)
-    {
-        for(unsigned int i = 0; i < controller->GetModeCount(); i++)
+        if(current != *next)
         {
-            if(controller->GetModeName(i) == "Direct")
-            {
-                controller->SetActiveMode(int(i));
-                break;
-            }
+            device->SetColor(led, *next);
+            changed = true;
         }
     }
+    if(changed) device->UpdateLEDs();
 }
 
-/*---------------------------------------------------------*\
-| Start / stop                                              |
-\*---------------------------------------------------------*/
 void AudioFlashTab::Start()
 {
-    if(effect_running.exchange(true))
-    {
-        return;
-    }
+    if(effect_running) return;
 
     ResolveControllers();
-    SetDirectMode();
-
-    /*-----------------------------------------------------*\
-    | Apply the selected audio source before starting        |
-    \*-----------------------------------------------------*/
-    {
-        std::string id;
-        {
-            std::lock_guard<std::mutex> lock(settings_mutex);
-            id = settings.audio_source_id;
-        }
-        capture.SetSourceId(id);
-    }
-
+    capture.SetSourceId(settings.audio_source_id);
     capture.Start();
-    effect_thread = std::thread(&AudioFlashTab::EffectLoop, this);
+    capture_active = true;
+    effect_running = true;
+    peak = PEAK_FLOOR;
+    average = meter_env = out_brightness = 0.0;
+    clock.restart();
+    last_frame = input_clock.elapsed();
+    scene_start = 0;
+    EffectTick();
 
-    /*-----------------------------------------------------*\
-    | Remember that the effect should start automatically    |
-    | the next time OpenRGB launches.                        |
-    \*-----------------------------------------------------*/
-    {
-        std::lock_guard<std::mutex> lock(settings_mutex);
-        settings.auto_start = true;
-    }
+    settings.auto_start = true;
     SaveSettings();
-
-    if(hint_label != nullptr)
-    {
-        hint_label->setText("已启动：灯光正在跟随音乐闪烁。");
-    }
-
+    UpdateHint();
     FLASH_LOG_INFO("[AudioFlashPlugin] effect started");
 }
 
 void AudioFlashTab::StopEffect()
 {
-    if(!effect_running.exchange(false))
-    {
-        return;
-    }
-
+    if(!effect_running) return;
+    effect_running = false;
     capture.Stop();
-    if(effect_thread.joinable())
-    {
-        effect_thread.join();
-    }
+    capture_active = false;
+    meter_env = out_brightness = 0.0;
 
-    /*-----------------------------------------------------*\
-    | Leave the lights dark when stopping                   |
-    \*-----------------------------------------------------*/
-    for(RGBControllerInterface* controller : controllers)
+    std::lock_guard lock(AudioFlashPlugin::device_mutex);
+    if(DevicesReady())
     {
-        controller->SetAllColors(0);
-        controller->UpdateLEDs();
+        for(auto& entry : controllers)
+        {
+            auto* device = entry.controller;
+            if(device->GetHidden()) continue;
+            if(entry.legacy)
+            {
+                device->SetAllColors(0);
+                device->UpdateLEDs();
+            }
+            else
+            {
+                bool affected = false;
+                const auto count = device->GetLEDCount();
+                for(unsigned int led = 0; led < count && led < entry.previous.size(); ++led)
+                {
+                    if(!entry.previous[led]) continue;
+                    device->SetColor(led, 0);
+                    affected = true;
+                }
+                if(affected) device->UpdateLEDs();
+            }
+        }
     }
-
+    for(auto& entry : controllers)
+    {
+        std::fill(entry.previous.begin(), entry.previous.end(), std::nullopt);
+        entry.legacy = false;
+        entry.modePrepared = false;
+    }
     FLASH_LOG_INFO("[AudioFlashPlugin] effect stopped");
 }
 
 void AudioFlashTab::Stop()
 {
     StopEffect();
-
-    /*-----------------------------------------------------*\
-    | Explicit stop: do not auto-start on the next launch.   |
-    \*-----------------------------------------------------*/
-    {
-        std::lock_guard<std::mutex> lock(settings_mutex);
-        settings.auto_start = false;
-    }
+    settings.auto_start = false;
     SaveSettings();
-
-    if(hint_label != nullptr)
-    {
-        hint_label->setText("已停止：灯光已关闭。");
-    }
+    UpdateHint();
+    RefreshStatus();
 }
 
 void AudioFlashTab::Shutdown()
 {
     StopEffect();
+    capture.Stop();
+    capture_active = false;
     SaveSettings();
 }
 
-/*---------------------------------------------------------*\
-| Effect loop (runs in its own thread)                      |
-\*---------------------------------------------------------*/
-void AudioFlashTab::EffectLoop()
+void AudioFlashTab::EffectTick()
 {
-    double peak = PEAK_FLOOR;
-    double avg  = 0.0;
-    double env  = 0.0;
-
-    auto last_time = std::chrono::steady_clock::now();
-
-    while(effect_running)
+    const auto& local = settings;
+    const bool preview = editor->IsPreviewPlaying();
+    if(!effect_running && !preview)
     {
-        AudioFlashSettings local;
+        if(capture_active)
         {
-            std::lock_guard<std::mutex> lock(settings_mutex);
-            local = settings;
+            capture.Stop();
+            capture_active = false;
         }
+        return;
+    }
+    const qint64 now = input_clock.elapsed();
+    double dt = std::max(0.001, (now - last_frame) / 1000.0);
+    last_frame = now;
+    const bool timeline = effect_running && local.mode == "timeline";
+    const double master = local.max_brightness / 100.0;
+    const bool react = (effect_running && local.mode == "music") || (timeline && Lighting::NeedsAudio(output_scene))
+                    || (preview && Lighting::NeedsAudio(editor->ActiveScene()));
+    if(react && !capture_active)
+    {
+        capture.SetSourceId(settings.audio_source_id);
+        capture.Start();
+        capture_active = true;
+    }
+    if(react)
+    {
+        double rms = capture.GetRms();
+        if(rms < SILENCE_RMS) rms = 0.0;
+        peak = std::max({rms, peak * std::exp(-dt / PEAK_TAU), PEAK_FLOOR});
+        average += (rms - average) * (1.0 - std::exp(-dt / AVG_TAU));
 
-        auto now = std::chrono::steady_clock::now();
-        double dt = std::chrono::duration<double>(now - last_time).count();
-        last_time = now;
-        if(dt <= 0.0)
+        double target = 0.0;
+        if(rms > 0.0)
         {
-            dt = 0.016;
+            const double level = std::min(1.0, rms / peak);
+            const double base = local.base_level / 100.0 * std::clamp((level - 0.25) / 0.75, 0.0, 1.0);
+            const double ratio = rms / std::max(average, 0.004);
+            const double onset_start = 1.6 - 1.1 * (local.sensitivity / 100.0);
+            const double onset = std::clamp((ratio - onset_start) / ONSET_RANGE, 0.0, 1.0);
+            target = std::max(base, onset);
         }
+        const double tau = target > meter_env ? ATTACK_TAU : local.decay;
+        meter_env += (target - meter_env) * (1.0 - std::exp(-dt / tau));
+        const double minimum = std::min(master, local.min_brightness / 100.0);
+        out_brightness = minimum + (master - minimum) * std::pow(std::max(0.0, meter_env), GAMMA);
+    }
+    else
+    {
+        meter_env = 0.0;
+        out_brightness = local.mode == "off" ? 0.0 : master;
+    }
 
-        double brightness = 0.0;
-
-        if(local.mode == "off")
-        {
-            env = 0.0;
-            brightness = 0.0;
-        }
-        else if(local.mode == "static")
-        {
-            brightness = local.max_brightness / 100.0;
-            env = 0.0;
-        }
-        else /* music */
-        {
-            double rms = (double)capture.GetRms();
-            if(rms < SILENCE_RMS)
-            {
-                rms = 0.0;
-            }
-
-            peak = std::max(rms, peak * std::exp(-dt / PEAK_TAU));
-            peak = std::max(peak, PEAK_FLOOR);
-
-            avg += (rms - avg) * (1.0 - std::exp(-dt / AVG_TAU));
-
-            double onset_start = 1.6 - 1.1 * (local.sensitivity / 100.0);
-            double base_level  = local.base_level / 100.0;
-            double min_b       = local.min_brightness / 100.0;
-            double max_b       = local.max_brightness / 100.0;
-
-            double target = 0.0;
-            if(rms > 0.0)
-            {
-                double level = std::min(1.0, rms / peak);
-                double base  = base_level * std::max(0.0, std::min(1.0, (level - 0.25) / 0.75));
-
-                double ratio = rms / std::max(avg, 0.004);
-                double onset = std::max(0.0, std::min(1.0, (ratio - onset_start) / ONSET_RANGE));
-
-                target = std::max(base, onset);
-            }
-
-            double tau   = (target > env) ? ATTACK_TAU : local.decay;
-            double coeff = 1.0 - std::exp(-dt / tau);
-            env += (target - env) * coeff;
-
-            if(max_b < min_b)
-            {
-                brightness = max_b;
-            }
-            else
-            {
-                brightness = min_b + (max_b - min_b) * std::pow(std::max(0.0, env), GAMMA);
-            }
-        }
-
-        /*-------------------------------------------------*\
-        | Write the color to all LEDs                       |
-        \*-----------------------------------------------------*/
-        int r = int(std::lround(local.color_r * brightness));
-        int g = int(std::lround(local.color_g * brightness));
-        int b = int(std::lround(local.color_b * brightness));
-        r = std::max(0, std::min(255, r));
-        g = std::max(0, std::min(255, g));
-        b = std::max(0, std::min(255, b));
-
-        RGBColor color = (RGBColor)((b << 16) | (g << 8) | r);
-
-        for(RGBControllerInterface* controller : controllers)
-        {
-            controller->SetAllColors(color);
-            controller->UpdateLEDs();
-        }
-
-        meter_env      = (float)env;
-        out_brightness = (float)brightness;
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    UpdateInputs(now, timeline);
+    if(!effect_running) return;
+    double legacyBrightness = local.mode == "music" ? out_brightness : (local.mode == "off" ? 0.0 : master);
+    auto channel = [&](int value) { return int(std::lround(std::clamp(value * legacyBrightness, 0.0, 255.0))); };
+    RGBColor legacyColor = ToRGBColor(channel(local.color_r), channel(local.color_g), channel(local.color_b));
+    qint64 time = timeline ? clock.elapsed() - scene_start : 0;
+    std::lock_guard lock(AudioFlashPlugin::device_mutex);
+    if(!DevicesReady()) return;
+    for(auto& entry : controllers)
+    {
+        ApplyFrame(entry, timeline, legacyColor, time, master);
     }
 }
 
-/*---------------------------------------------------------*\
-| UI helpers                                                |
-\*---------------------------------------------------------*/
-void AudioFlashTab::ApplyColorToUiLocked()
+void AudioFlashTab::UpdateInputs(qint64 now, bool output)
+{
+    using Lighting::Effect;
+    const auto& preview = editor->ActiveScene();
+    bool previewing = editor->IsPreviewPlaying();
+    auto used = [&](Effect effect)
+    {
+        return (output && Lighting::UsesEffect(output_scene, effect))
+            || (previewing && Lighting::UsesEffect(preview, effect));
+    };
+    if(used(Effect::Reactive) || used(Effect::Ripple))
+    {
+        int dt = int(std::clamp(now - last_input, qint64(0), qint64(Lighting::MaxDuration)));
+        for(auto& press : inputs.presses) press.age += dt;
+        inputs.presses.erase(std::remove_if(inputs.presses.begin(), inputs.presses.end(),
+                             [](const auto& press) { return press.age >= Lighting::MaxDuration; }), inputs.presses.end());
+        std::array<bool, 256> mapped = Lighting::KeyboardKeys();
+        for(int key = 0; key < int(keys_down.size()); ++key)
+        {
+            if(!mapped[key]) continue;
+            bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
+            if(down && !keys_down[key])
+            {
+                if(inputs.presses.size() >= 24) inputs.presses.erase(inputs.presses.begin());
+                inputs.presses.push_back({key, 0});
+            }
+            keys_down[key] = down;
+        }
+    }
+    else
+    {
+        keys_down.fill(false);
+        inputs.presses.clear();
+    }
+    last_input = now;
+    if(used(Effect::Ambient) && now - last_ambient >= 180)
+    {
+        last_ambient = now;
+        if(auto* screen = QGuiApplication::primaryScreen())
+        {
+            auto snapshot = screen->grabWindow(0).scaled(24, 16, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).toImage();
+            if(!snapshot.isNull())
+            {
+                auto averageColor = [&](int x, int y, int width, int height)
+                {
+                    int r = 0, g = 0, b = 0;
+                    for(int row = y; row < y + height; ++row)
+                    {
+                        for(int col = x; col < x + width; ++col)
+                        {
+                            auto color = snapshot.pixelColor(col, row);
+                            r += color.red();
+                            g += color.green();
+                            b += color.blue();
+                        }
+                    }
+                    int count = width * height;
+                    return ToRGBColor(r / count, g / count, b / count);
+                };
+                inputs.ambient = {averageColor(8, 5, 8, 6), averageColor(0, 0, 8, 16), averageColor(16, 0, 8, 16),
+                                  averageColor(8, 0, 8, 5), averageColor(8, 11, 8, 5)};
+            }
+        }
+    }
+    inputs.meter = std::clamp(meter_env, 0.0, 1.0);
+    editor->SetInputs(inputs);
+}
+
+void AudioFlashTab::ApplyColorToUi()
 {
     swatch->setStyleSheet(ColorCss(settings.color_r, settings.color_g, settings.color_b));
     hex_edit->setText(ColorHex(settings.color_r, settings.color_g, settings.color_b));
 }
 
-void AudioFlashTab::ApplyColorToUi()
-{
-    std::lock_guard<std::mutex> lock(settings_mutex);
-    ApplyColorToUiLocked();
-}
-
 void AudioFlashTab::UpdateSliderLabels()
 {
-    std::lock_guard<std::mutex> lock(settings_mutex);
     bright_value->setText(QString("%1%").arg(settings.max_brightness));
     sens_value->setText(QString("%1").arg(settings.sensitivity));
     decay_value->setText(QString("%1s").arg(settings.decay, 0, 'f', 2));
@@ -517,21 +581,45 @@ void AudioFlashTab::UpdateSliderLabels()
 
 void AudioFlashTab::RefreshStatus()
 {
-    meter_bar->setValue(int(std::max(0.0f, std::min(1.0f, meter_env.load())) * 100.0f));
-    meter_value->setText(QString("%1%").arg(int(std::max(0.0f, std::min(1.0f, out_brightness.load())) * 100.0f)));
-
-    std::string dev_text;
+    bool stale = false;
     {
-        std::lock_guard<std::mutex> lock(status_mutex);
-        dev_text = status_device_text;
+        std::lock_guard lock(AudioFlashPlugin::device_mutex);
+        if(DevicesReady())
+        {
+            stale = std::any_of(controllers.begin(), controllers.end(), [](const DeviceOutput& entry)
+            {
+                return entry.controller->GetHidden() || entry.controller->GetLEDCount() != entry.device.leds.size();
+            });
+        }
+        else stale = !AudioFlashPlugin::detecting;
     }
+    if(stale) ResolveControllers();
+    meter_bar->setValue(int(std::clamp(meter_env, 0.0, 1.0) * 100.0));
+    meter_value->setText(QString("%1%").arg(int(std::clamp(out_brightness, 0.0, 1.0) * 100.0)));
 
     conn_label->setText(QString("OpenRGB：%1 · %2 颗灯珠")
-                        .arg(QString::fromStdString(dev_text))
-                        .arg(device_led_count.load()));
+                        .arg(QString::fromStdString(status_device_text))
+                        .arg(device_led_count));
 
     std::string audio_name = capture.GetDeviceName();
     audio_label->setText("当前采集：" + (audio_name.empty() ? QString("—") : QString::fromStdString(audio_name)));
+    bool scene = settings.mode == "timeline";
+    bool mapped = std::any_of(controllers.begin(), controllers.end(), [](const auto& device) { return !device.layers.empty(); });
+    auto active = scene && effect_running ? QString::fromStdString(output_scene.name) : QString();
+    editor->SetPlaybackStatus(active, mapped, settings.max_brightness / 100.0, out_brightness,
+                              (effect_running && (settings.mode == "music" || (scene && Lighting::NeedsAudio(output_scene))))
+                               || (editor->IsPreviewPlaying() && Lighting::NeedsAudio(editor->ActiveScene())));
+}
+
+void AudioFlashTab::UpdateHint()
+{
+    start_btn->setEnabled(!effect_running);
+    stop_btn->setEnabled(effect_running || settings.auto_start);
+    if(!effect_running) hint_label->setText(settings.auto_start ? "正在自动启动…" : "输出已停止");
+    else if(settings.mode == "timeline") hint_label->setText("正在输出 · " + QString::fromStdString(output_scene.name));
+    else if(settings.mode == "static") hint_label->setText("正在输出固定颜色");
+    else if(settings.mode == "off") hint_label->setText("已关灯");
+    else hint_label->setText("正在输出音乐闪烁");
 }
 
 /*---------------------------------------------------------*\
@@ -544,11 +632,7 @@ void AudioFlashTab::PopulateAudioSources()
         return;
     }
 
-    std::string selected_id;
-    {
-        std::lock_guard<std::mutex> lock(settings_mutex);
-        selected_id = settings.audio_source_id;
-    }
+    const auto selected_id = settings.audio_source_id;
 
     QSignalBlocker blocker(source_box);
     source_box->clear();
@@ -645,7 +729,6 @@ void AudioFlashTab::PopulateAudioSources()
     if(idx < 0)
     {
         idx = 0;
-        std::lock_guard<std::mutex> lock(settings_mutex);
         settings.audio_source_id.clear();
     }
     source_box->setCurrentIndex(idx);
@@ -662,10 +745,7 @@ void AudioFlashTab::RefreshAudioSources()
     {
         current = source_box->currentData().toString().toStdString();
     }
-    {
-        std::lock_guard<std::mutex> lock(settings_mutex);
-        settings.audio_source_id = current;
-    }
+    settings.audio_source_id = current;
     PopulateAudioSources();
 
     /*-----------------------------------------------------*\
@@ -694,7 +774,20 @@ void AudioFlashTab::RefreshAudioSources()
 \*---------------------------------------------------------*/
 void AudioFlashTab::BuildUi()
 {
-    QVBoxLayout* root = new QVBoxLayout(this);
+    auto* page = new QVBoxLayout(this);
+    page->setContentsMargins(0, 0, 0, 0);
+    auto* tabs = new QTabWidget(this);
+    page->addWidget(tabs);
+    auto* scroll = new QScrollArea(tabs);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* controls = new QWidget(scroll);
+    scroll->setWidget(controls);
+    tabs->addTab(scroll, "基础控制");
+    editor = new LightingEditor(std::move(saved_scenes), saved_scene, tabs);
+    tabs->addTab(editor, "灯效编辑器");
+
+    QVBoxLayout* root = new QVBoxLayout(controls);
     root->setContentsMargins(10, 10, 10, 10);
     root->setSpacing(8);
 
@@ -706,6 +799,11 @@ void AudioFlashTab::BuildUi()
     mode_box->addItem("音乐闪烁", "music");
     mode_box->addItem("固定颜色", "static");
     mode_box->addItem("关闭",     "off");
+    mode_box->addItem("自定义灯效", "timeline");
+    const int savedMode = mode_box->findData(QString::fromStdString(settings.mode));
+    mode_box->setCurrentIndex(std::max(0, savedMode));
+    if(savedMode < 0) settings.mode = "music";
+    if(settings.mode == "timeline") tabs->setCurrentWidget(editor);
     mode_layout->addWidget(new QLabel("模式：", mode_group));
     mode_layout->addWidget(mode_box, 1);
     root->addWidget(mode_group);
@@ -831,14 +929,7 @@ void AudioFlashTab::BuildUi()
     \*-----------------------------------------------------*/
     PopulateAudioSources();
 
-    bool will_auto_start = false;
-    {
-        std::lock_guard<std::mutex> lock(settings_mutex);
-        will_auto_start = settings.auto_start;
-    }
-    hint_label = new QLabel(will_auto_start
-                            ? "正在自动启动…"
-                            : "点「启动闪烁」后灯光才会跟随音乐。", this);
+    hint_label = new QLabel(controls);
     hint_label->setStyleSheet("color: #888;");
     root->addWidget(hint_label);
 
@@ -865,10 +956,7 @@ void AudioFlashTab::BuildUi()
     connect(source_box, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int)
     {
         std::string id = source_box->currentData().toString().toStdString();
-        {
-            std::lock_guard<std::mutex> lock(settings_mutex);
-            settings.audio_source_id = id;
-        }
+        settings.audio_source_id = id;
         capture.SetSourceId(id);
         SaveSettings();
     });
@@ -880,12 +968,40 @@ void AudioFlashTab::BuildUi()
 
     connect(mode_box, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int)
     {
+        settings.mode = mode_box->currentData().toString().toStdString();
+        if(settings.mode == "timeline")
         {
-            std::lock_guard<std::mutex> lock(settings_mutex);
-            settings.mode = mode_box->currentData().toString().toStdString();
+            output_scene = editor->ActiveScene();
+            RebuildOutputLayers();
         }
+        if(effect_running)
+        {
+            scene_start = clock.elapsed();
+            for(auto& device : controllers) device.modePrepared = false;
+        }
+        UpdateHint();
         SaveSettings();
     });
+    connect(editor, &LightingEditor::Changed, this, [this]()
+    {
+        SaveSettings();
+    });
+    connect(editor, &LightingEditor::OutputRequested, this, [this]()
+    {
+        output_scene = editor->ActiveScene();
+        RebuildOutputLayers();
+        mode_box->setCurrentIndex(mode_box->findData("timeline"));
+        if(effect_running)
+        {
+            scene_start = clock.elapsed();
+            EffectTick();
+        }
+        else Start();
+        UpdateHint();
+        SaveSettings();
+        RefreshStatus();
+    });
+    connect(editor, &LightingEditor::StopRequested, this, &AudioFlashTab::Stop);
 
     connect(hex_edit, &QLineEdit::returnPressed, this, [this]()
     {
@@ -898,12 +1014,9 @@ void AudioFlashTab::BuildUi()
         unsigned int v = t.toUInt(&ok, 16);
         if(ok && t.length() == 6)
         {
-            {
-                std::lock_guard<std::mutex> lock(settings_mutex);
-                settings.color_r = int((v >> 16) & 0xFF);
-                settings.color_g = int((v >> 8)  & 0xFF);
-                settings.color_b = int(v & 0xFF);
-            }
+            settings.color_r = int((v >> 16) & 0xFF);
+            settings.color_g = int((v >> 8)  & 0xFF);
+            settings.color_b = int(v & 0xFF);
             ApplyColorToUi();
             SaveSettings();
         }
@@ -915,22 +1028,12 @@ void AudioFlashTab::BuildUi()
 
     connect(pick_color_btn, &QPushButton::clicked, this, [this]()
     {
-        int r, g, b;
-        {
-            std::lock_guard<std::mutex> lock(settings_mutex);
-            r = settings.color_r;
-            g = settings.color_g;
-            b = settings.color_b;
-        }
-        QColor c = QColorDialog::getColor(QColor(r, g, b), this, "选择灯光颜色");
+        QColor c = QColorDialog::getColor(QColor(settings.color_r, settings.color_g, settings.color_b), this, "选择灯光颜色");
         if(c.isValid())
         {
-            {
-                std::lock_guard<std::mutex> lock(settings_mutex);
-                settings.color_r = c.red();
-                settings.color_g = c.green();
-                settings.color_b = c.blue();
-            }
+            settings.color_r = c.red();
+            settings.color_g = c.green();
+            settings.color_b = c.blue();
             ApplyColorToUi();
             SaveSettings();
         }
@@ -938,31 +1041,31 @@ void AudioFlashTab::BuildUi()
 
     connect(bright_slider, &QSlider::valueChanged, this, [this](int v)
     {
-        { std::lock_guard<std::mutex> lock(settings_mutex); settings.max_brightness = v; }
+        settings.max_brightness = v;
         UpdateSliderLabels();
         SaveSettings();
     });
     connect(sens_slider, &QSlider::valueChanged, this, [this](int v)
     {
-        { std::lock_guard<std::mutex> lock(settings_mutex); settings.sensitivity = v; }
+        settings.sensitivity = v;
         UpdateSliderLabels();
         SaveSettings();
     });
     connect(decay_slider, &QSlider::valueChanged, this, [this](int v)
     {
-        { std::lock_guard<std::mutex> lock(settings_mutex); settings.decay = v / 100.0; }
+        settings.decay = v / 100.0;
         UpdateSliderLabels();
         SaveSettings();
     });
     connect(base_slider, &QSlider::valueChanged, this, [this](int v)
     {
-        { std::lock_guard<std::mutex> lock(settings_mutex); settings.base_level = v; }
+        settings.base_level = v;
         UpdateSliderLabels();
         SaveSettings();
     });
     connect(min_slider, &QSlider::valueChanged, this, [this](int v)
     {
-        { std::lock_guard<std::mutex> lock(settings_mutex); settings.min_brightness = v; }
+        settings.min_brightness = v;
         UpdateSliderLabels();
         SaveSettings();
     });
@@ -987,8 +1090,5 @@ void AudioFlashTab::BuildUi()
 \*---------------------------------------------------------*/
 void AudioFlashTab::RefreshControllers()
 {
-    if(!effect_running)
-    {
-        ResolveControllers();
-    }
+    ResolveControllers();
 }

@@ -2,10 +2,10 @@
     "Id" : "org.openrgb.audioflashplugin",
     "Name" : "Audio Flash",
     "VendorId" : "darkzhexue",
-    "Version" : "1.0.0",
-    "VersionStr" : "1.0.0",
-    "Url" : "https://github.com/darkzhexue/openrgb-audio-flash",
+    "Version" : "2.0.0",
+    "VersionStr" : "2.0.0",
+    "Url" : "https://github.com/darkzhexue/openrgb-audio-flash-plugin",
     "Commit" : "",
-    "Description" : "Music-reactive beat flash with custom color (#66CCFF by default)",
+    "Description" : "Music-reactive lighting and a per-region RGB keyframe editor",
     "OpenRGBPluginAPIVersion" : 5
 }

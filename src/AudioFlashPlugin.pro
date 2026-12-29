@@ -25,12 +25,16 @@ INCLUDEPATH += \
 HEADERS += \
     AudioFlashPlugin.h \
     AudioFlashTab.h \
-    AudioCapture.h
+    AudioCapture.h \
+    LightingScene.h \
+    LightingEditor.h
 
 SOURCES += \
     AudioFlashPlugin.cpp \
     AudioFlashTab.cpp \
-    AudioCapture.cpp
+    AudioCapture.cpp \
+    LightingScene.cpp \
+    LightingEditor.cpp
 
 #---------------------------------------------------------#
 # Windows configuration                                    #

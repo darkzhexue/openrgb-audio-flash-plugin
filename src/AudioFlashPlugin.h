@@ -13,7 +13,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -62,7 +61,9 @@ public:
     | Plugin instance data                                  |
     \*-----------------------------------------------------*/
     static OpenRGBPluginAPIInterface*   api;
-    static std::atomic<bool>            stopping;
+    static std::recursive_mutex        device_mutex;
+    static unsigned int                device_revision;
+    static bool                        detecting;
 
 public slots:
     void                RefreshControllers();

@@ -21,12 +21,14 @@
 #include "ResourceManagerCallback.h"
 
 #define PLUGIN_NAME     "Audio Flash"
-#define PLUGIN_DESC     "Music-reactive beat flash with custom color (#66CCFF by default)"
-#define PLUGIN_VERSION  "1.1.0"
+#define PLUGIN_DESC     "Music-reactive lighting and a per-region RGB keyframe editor"
+#define PLUGIN_VERSION  "2.0.0"
 #define PLUGIN_URL      "https://github.com/darkzhexue/openrgb-audio-flash-plugin"
 
 OpenRGBPluginAPIInterface* AudioFlashPlugin::api      = nullptr;
-std::atomic<bool>          AudioFlashPlugin::stopping{false};
+std::recursive_mutex       AudioFlashPlugin::device_mutex;
+unsigned int               AudioFlashPlugin::device_revision = 0;
+bool                       AudioFlashPlugin::detecting = false;
 
 AudioFlashPlugin::AudioFlashPlugin()
 {
@@ -158,12 +160,20 @@ void AudioFlashPlugin::RefreshControllers()
 
 void AudioFlashPlugin::ResourceManagerUpdated(unsigned int update_reason)
 {
-    /*-----------------------------------------------------*\
-    | Device list changed (rescan / hotplug): refresh the   |
-    | controller list on the GUI thread                     |
-    \*-----------------------------------------------------*/
-    if(update_reason == RESOURCEMANAGER_UPDATE_REASON_DEVICE_LIST_UPDATED && tab != nullptr)
+    switch(update_reason)
     {
-        QMetaObject::invokeMethod(this, "RefreshControllers", Qt::QueuedConnection);
+        case RESOURCEMANAGER_UPDATE_REASON_DETECTION_STARTED:
+        case RESOURCEMANAGER_UPDATE_REASON_DETECTION_COMPLETE:
+        case RESOURCEMANAGER_UPDATE_REASON_DEVICE_LIST_UPDATED:
+        {
+            std::lock_guard lock(device_mutex);
+            if(update_reason == RESOURCEMANAGER_UPDATE_REASON_DETECTION_STARTED) detecting = true;
+            if(update_reason == RESOURCEMANAGER_UPDATE_REASON_DETECTION_COMPLETE) detecting = false;
+            ++device_revision;
+            break;
+        }
+        default:
+            return;
     }
+    QMetaObject::invokeMethod(this, "RefreshControllers", Qt::QueuedConnection);
 }
