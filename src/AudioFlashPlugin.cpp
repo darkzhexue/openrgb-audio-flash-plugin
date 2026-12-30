@@ -22,7 +22,7 @@
 
 #define PLUGIN_NAME     "Audio Flash"
 #define PLUGIN_DESC     "Music-reactive lighting and a per-region RGB keyframe editor"
-#define PLUGIN_VERSION  "2.0.0"
+#define PLUGIN_VERSION  "2.0.1"
 #define PLUGIN_URL      "https://github.com/darkzhexue/openrgb-audio-flash-plugin"
 
 OpenRGBPluginAPIInterface* AudioFlashPlugin::api      = nullptr;

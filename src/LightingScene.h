@@ -16,6 +16,37 @@ constexpr int MaxDuration = 60000;
 constexpr int MaxScenes = 32;
 constexpr int MaxTracks = 64;
 constexpr int MaxFrames = 256;
+constexpr int MinPlaybackSpeed = 25;
+constexpr int NormalPlaybackSpeed = 100;
+constexpr int MaxPlaybackSpeed = 400;
+
+class PlaybackClock
+{
+public:
+    void Reset(std::int64_t now, std::int64_t position = 0)
+    {
+        anchor = now;
+        scaledPosition = position * NormalPlaybackSpeed;
+    }
+
+    void SetSpeed(int percent, std::int64_t now)
+    {
+        scaledPosition += (now - anchor) * speed;
+        anchor = now;
+        speed = percent;
+    }
+
+    std::int64_t Position(std::int64_t now) const
+    {
+        return (scaledPosition + (now - anchor) * speed) / NormalPlaybackSpeed;
+    }
+
+private:
+    std::int64_t anchor = 0;
+    // Store hundredths of a millisecond so dragging the speed control never drops time.
+    std::int64_t scaledPosition = 0;
+    int speed = NormalPlaybackSpeed;
+};
 
 enum class Group { Case, Keyboard, Other };
 enum class Scope { Group, Device, Zone, Segment, Pixels };

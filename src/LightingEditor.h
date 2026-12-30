@@ -22,7 +22,7 @@ class LightingEditor : public QWidget
     Q_OBJECT
 
 public:
-    LightingEditor(std::vector<Lighting::Scene> scenes, int selected, QWidget* parent = nullptr);
+    LightingEditor(std::vector<Lighting::Scene> scenes, int selected, int speed, QWidget* parent = nullptr);
     const std::vector<Lighting::Scene>& Scenes() const { return scenes; }
     const Lighting::Scene& ActiveScene() const { return scenes[selected]; }
     int ActiveIndex() const { return selected; }
@@ -35,6 +35,7 @@ signals:
     void Changed(bool restart);
     void OutputRequested();
     void StopRequested();
+    void PlaybackSpeedChanged(int percent);
 
 private:
     struct Region
@@ -82,8 +83,9 @@ private:
     int time = 0;
     qint64 elapsedTime = 0;
     bool playing = false;
-    qint64 previewStart = 0;
     QElapsedTimer previewClock;
+    Lighting::PlaybackClock previewPosition;
+    int playbackSpeed;
     double master = 1.0;
     double audio = 1.0;
     bool audioAvailable = false;

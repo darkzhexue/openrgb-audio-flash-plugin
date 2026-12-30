@@ -18,6 +18,7 @@
 #include <QScrollArea>
 #include <QSet>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QTimer>
@@ -447,8 +448,8 @@ private:
     }
 };
 
-LightingEditor::LightingEditor(std::vector<Lighting::Scene> initial, int index, QWidget* parent)
-    : QWidget(parent), scenes(std::move(initial))
+LightingEditor::LightingEditor(std::vector<Lighting::Scene> initial, int index, int speed, QWidget* parent)
+    : QWidget(parent), scenes(std::move(initial)), playbackSpeed(speed)
 {
     if(scenes.empty()) scenes.push_back(Lighting::StarterScene());
     selected = std::clamp(index, 0, int(scenes.size()) - 1);
@@ -530,6 +531,39 @@ void LightingEditor::BuildUi()
     playback->addWidget(duration);
     loop = new QCheckBox("循环", this);
     playback->addWidget(loop);
+    auto* speedLabel = new QLabel("速度", this);
+    auto* speedSlider = new QSlider(Qt::Horizontal, this);
+    speedSlider->setRange(Lighting::MinPlaybackSpeed, Lighting::MaxPlaybackSpeed);
+    speedSlider->setSingleStep(5);
+    speedSlider->setPageStep(25);
+    speedSlider->setValue(playbackSpeed);
+    speedSlider->setMinimumWidth(74);
+    speedSlider->setMaximumWidth(128);
+    speedSlider->setAccessibleName("动画播放速度滑块");
+    auto* speedValue = new QSpinBox(this);
+    speedValue->setRange(Lighting::MinPlaybackSpeed, Lighting::MaxPlaybackSpeed);
+    speedValue->setSingleStep(25);
+    speedValue->setSuffix("%");
+    speedValue->setValue(playbackSpeed);
+    speedValue->setKeyboardTracking(false);
+    speedValue->setAccessibleName("动画播放速度百分比");
+    speedLabel->setBuddy(speedValue);
+    const QString speedHelp = "调整屏幕预览和设备输出的动画速度。100% 为原速。";
+    speedSlider->setToolTip(speedHelp);
+    speedValue->setToolTip(speedHelp);
+    playback->addSpacing(8);
+    playback->addWidget(speedLabel);
+    playback->addWidget(speedSlider, 1);
+    playback->addWidget(speedValue);
+    connect(speedSlider, &QSlider::valueChanged, speedValue, &QSpinBox::setValue);
+    connect(speedValue, &QSpinBox::valueChanged, this, [this, speedSlider](int percent)
+    {
+        const QSignalBlocker block(speedSlider);
+        speedSlider->setValue(percent);
+        if(playing) previewPosition.SetSpeed(percent, previewClock.elapsed());
+        playbackSpeed = percent;
+        emit PlaybackSpeedChanged(percent);
+    });
     playback->addStretch(1);
     output = button(playback, "输出到设备");
     output->setProperty("primary", true);
@@ -647,7 +681,7 @@ void LightingEditor::BuildUi()
     timer->setInterval(25);
     connect(timer, &QTimer::timeout, this, [this]()
     {
-        elapsedTime = previewStart + previewClock.elapsed();
+        elapsedTime = previewPosition.Position(previewClock.elapsed());
         time = Lighting::Playhead(Scene(), elapsedTime);
         if(!Scene().loop && elapsedTime >= Scene().duration) StopPreview();
         RefreshPreview();
@@ -963,13 +997,17 @@ void LightingEditor::TogglePreview()
 {
     if(playing)
     {
+        elapsedTime = previewPosition.Position(previewClock.elapsed());
+        time = Lighting::Playhead(Scene(), elapsedTime);
         StopPreview();
+        RefreshPreview();
         return;
     }
     if(time >= Scene().duration) elapsedTime = time = 0;
     playing = true;
-    previewStart = elapsedTime;
     previewClock.restart();
+    previewPosition.Reset(0, elapsedTime);
+    previewPosition.SetSpeed(playbackSpeed, 0);
     play->setText("暂停预览");
     timer->start();
 }

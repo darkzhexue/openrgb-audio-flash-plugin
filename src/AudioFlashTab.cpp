@@ -77,6 +77,8 @@ AudioFlashTab::AudioFlashTab(QWidget* parent)
     | (audio source combo, sliders) show the saved values.   |
     \*-----------------------------------------------------*/
     LoadSettings();
+    input_clock.start();
+    output_position.SetSpeed(settings.playback_speed, input_clock.elapsed());
     BuildUi();
     if(output_scene.name.empty()) output_scene = editor->ActiveScene();
 
@@ -94,7 +96,6 @@ AudioFlashTab::AudioFlashTab(QWidget* parent)
     ui_timer = new QTimer(this);
     connect(ui_timer, &QTimer::timeout, this, &AudioFlashTab::RefreshStatus);
     ui_timer->start(80);
-    input_clock.start();
 
     /*-----------------------------------------------------*\
     | Resume flashing automatically if it was running when   |
@@ -148,6 +149,11 @@ void AudioFlashTab::LoadSettings()
         if(j.contains("min_brightness") && j["min_brightness"].is_number()) settings.min_brightness = j["min_brightness"].get<int>();
         if(j.contains("audio_source_id") && j["audio_source_id"].is_string()) settings.audio_source_id = j["audio_source_id"].get<std::string>();
         if(j.contains("auto_start") && j["auto_start"].is_boolean())         settings.auto_start      = j["auto_start"].get<bool>();
+        if(j.contains("playback_speed_percent") && j["playback_speed_percent"].is_number_integer())
+        {
+            auto speed = j["playback_speed_percent"].get<double>();
+            settings.playback_speed = int(std::clamp(speed, double(Lighting::MinPlaybackSpeed), double(Lighting::MaxPlaybackSpeed)));
+        }
         if(j.contains("active_scene") && j["active_scene"].is_number_integer()) saved_scene = j["active_scene"].get<int>();
         if(j.contains("output_scene"))
         {
@@ -190,6 +196,7 @@ void AudioFlashTab::LoadSettings()
 
 void AudioFlashTab::SaveSettings()
 {
+    if(speed_save_timer) speed_save_timer->stop();
     if(AudioFlashPlugin::api == nullptr)
     {
         return;
@@ -205,6 +212,7 @@ void AudioFlashTab::SaveSettings()
         j["min_brightness"]   = settings.min_brightness;
         j["audio_source_id"]  = settings.audio_source_id;
         j["auto_start"]       = settings.auto_start;
+        j["playback_speed_percent"] = settings.playback_speed;
         if(editor)
         {
             j["active_scene"] = editor->ActiveIndex();
@@ -357,9 +365,8 @@ void AudioFlashTab::Start()
     effect_running = true;
     peak = PEAK_FLOOR;
     average = meter_env = out_brightness = 0.0;
-    clock.restart();
     last_frame = input_clock.elapsed();
-    scene_start = 0;
+    output_position.Reset(last_frame);
     EffectTick();
 
     settings.auto_start = true;
@@ -487,7 +494,7 @@ void AudioFlashTab::EffectTick()
     double legacyBrightness = local.mode == "music" ? out_brightness : (local.mode == "off" ? 0.0 : master);
     auto channel = [&](int value) { return int(std::lround(std::clamp(value * legacyBrightness, 0.0, 255.0))); };
     RGBColor legacyColor = ToRGBColor(channel(local.color_r), channel(local.color_g), channel(local.color_b));
-    qint64 time = timeline ? clock.elapsed() - scene_start : 0;
+    qint64 time = timeline ? output_position.Position(now) : 0;
     std::lock_guard lock(AudioFlashPlugin::device_mutex);
     if(!DevicesReady()) return;
     for(auto& entry : controllers)
@@ -784,8 +791,18 @@ void AudioFlashTab::BuildUi()
     auto* controls = new QWidget(scroll);
     scroll->setWidget(controls);
     tabs->addTab(scroll, "基础控制");
-    editor = new LightingEditor(std::move(saved_scenes), saved_scene, tabs);
+    editor = new LightingEditor(std::move(saved_scenes), saved_scene, settings.playback_speed, tabs);
     tabs->addTab(editor, "灯效编辑器");
+    speed_save_timer = new QTimer(this);
+    speed_save_timer->setSingleShot(true);
+    speed_save_timer->setInterval(250);
+    connect(speed_save_timer, &QTimer::timeout, this, &AudioFlashTab::SaveSettings);
+    connect(editor, &LightingEditor::PlaybackSpeedChanged, this, [this](int percent)
+    {
+        output_position.SetSpeed(percent, input_clock.elapsed());
+        settings.playback_speed = percent;
+        speed_save_timer->start();
+    });
 
     QVBoxLayout* root = new QVBoxLayout(controls);
     root->setContentsMargins(10, 10, 10, 10);
@@ -976,7 +993,7 @@ void AudioFlashTab::BuildUi()
         }
         if(effect_running)
         {
-            scene_start = clock.elapsed();
+            output_position.Reset(input_clock.elapsed());
             for(auto& device : controllers) device.modePrepared = false;
         }
         UpdateHint();
@@ -993,7 +1010,7 @@ void AudioFlashTab::BuildUi()
         mode_box->setCurrentIndex(mode_box->findData("timeline"));
         if(effect_running)
         {
-            scene_start = clock.elapsed();
+            output_position.Reset(input_clock.elapsed());
             EffectTick();
         }
         else Start();

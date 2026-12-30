@@ -42,6 +42,7 @@ struct AudioFlashSettings
     int         min_brightness  = 4;           /* 0..20 %                                   */
     std::string audio_source_id;               /* "" = default device; "appname:<exe>" etc. */
     bool        auto_start      = true;        /* start flashing when the plugin loads      */
+    int         playback_speed  = Lighting::NormalPlaybackSpeed;
 };
 
 class AudioFlashTab : public QWidget
@@ -103,10 +104,10 @@ private:
     \*-----------------------------------------------------*/
     AudioCapture            capture;
     QTimer*                 effect_timer = nullptr;
+    QTimer*                 speed_save_timer = nullptr;
     QElapsedTimer           input_clock;
-    QElapsedTimer           clock;
+    Lighting::PlaybackClock output_position;
     qint64                  last_frame = 0;
-    qint64                  scene_start = 0;
     bool                    effect_running = false;
     bool                    capture_active = false;
     Lighting::Scene         output_scene;
